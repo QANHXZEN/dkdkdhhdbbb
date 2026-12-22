@@ -22,7 +22,7 @@ urllib3.disable_warnings()
 # ═══════ CONFIG ═══════
 TG_CFG = {
     "token":    "8619108310:AAFGiq48HDjmRCq_V6lDa2yQD14gCXgmJFg",
-    "admin_id": "AUTO",   # "AUTO" = người đầu tiên /start thành admin, hoặc thay ID số
+    "admin_id": "8588555065",   # "AUTO" = người đầu tiên /start thành admin, hoặc thay ID số
 }
 CHECKKEY_URL = "https://ptavqamod.x10.mx/checkkey.php?key={key}&device_id=1"
 
@@ -694,6 +694,34 @@ def tg(method, **kw):
 def tg_send(chat_id, text):
     return tg("sendMessage", chat_id=chat_id, text=text, parse_mode="HTML")
 
+
+def tg_kb(chat_id, text, kb):
+    return tg("sendMessage", chat_id=chat_id, text=text, parse_mode="HTML",
+              reply_markup={"inline_keyboard": kb})
+
+def tg_answer_cb(cb_id, text=None):
+    kw = {"callback_query_id": cb_id}
+    if text: kw["text"] = text
+    return tg("answerCallbackQuery", **kw)
+
+MENU_MAIN = [
+    [{"text": "🎯 Dự đoán", "callback_data": "cmd:/pred"},
+     {"text": "📊 Trạng thái", "callback_data": "cmd:/status"}],
+    [{"text": "🟢 AUTO ON", "callback_data": "cmd:/auto on"},
+     {"text": "🔴 AUTO OFF", "callback_data": "cmd:/auto off"}],
+    [{"text": "🎲 Cược 10k", "callback_data": "cmd:/base 10000"},
+     {"text": "🎲 50k", "callback_data": "cmd:/base 50000"},
+     {"text": "🎲 100k", "callback_data": "cmd:/base 100000"}],
+    [{"text": "🎯 Mục tiêu +50k", "callback_data": "cmd:/target 50000"},
+     {"text": "+100k", "callback_data": "cmd:/target 100000"},
+     {"text": "+500k", "callback_data": "cmd:/target 500000"}],
+    [{"text": "👋 Logout", "callback_data": "cmd:/logout"}],
+]
+
+MENU_LOGIN = [
+    [{"text": "🔑 Nhập key / đăng nhập", "callback_data": "cmd:/help"}],
+]
+
 def fmt_state(s):
     cfg = s.get("config", {})
     hist = s.get("history", [])[:10]
@@ -729,6 +757,18 @@ def resolve_key(uid):
     return user_index().get(uid)
 
 def handle_update(upd):
+    # ── inline button presses ──
+    cb = upd.get("callback_query")
+    if cb:
+        chat_id = cb["message"]["chat"]["id"]
+        uid = str(cb["from"]["id"])
+        data = cb.get("data") or ""
+        tg_answer_cb(cb["id"])
+        if data.startswith("cmd:"):
+            fake = {"message": {"chat": {"id": chat_id}, "from": {"id": int(uid)},
+                                "text": data[4:].strip()}}
+            handle_update(fake)
+        return
     msg = upd.get("message") or upd.get("edited_message")
     if not msg:
         return
@@ -759,6 +799,8 @@ def handle_update(upd):
                 "/target &lt;số&gt; — mục tiêu lãi (đạt là dừng)\n"
                 "/status — trạng thái\n"
                 "/logout — thoát")
+        kb = MENU_LOGIN if not resolve_key(uid) else MENU_MAIN
+        tg_kb(chat_id, "👇 Bấm nút bên dưới, khỏi gõ lệnh:", kb)
         return
 
     if text.startswith("/key"):
@@ -815,7 +857,7 @@ def handle_update(upd):
             return d
 
         key_update(k, f)
-        tg_send(chat_id, f"✅ Đăng nhập: <b>{res['nickname']}</b> | Số dư: {int(res.get('money') or 0):,}đ")
+        tg_kb(chat_id, f"✅ Đăng nhập: <b>{res['nickname']}</b> | Số dư: {int(res.get('money') or 0):,}đ", MENU_MAIN)
         return
 
     if text.startswith("/pred"):
@@ -840,7 +882,7 @@ def handle_update(upd):
         streak = f"bệt {res['streak_side']} ×{res['streak']}" if res["streak"] >= 2 else "không bệt"
         tg_send(chat_id, f"🎯 <b>MD5 #{latest+1}: {pred}</b>\n"
                          f"A={res['A']} B={res['B']} K={res['K']} R={res['R']}\n"
-                         f"{res['formula']}\nBệt: {streak}\n<i>{res['reason']}</i>")
+                         f"{res['formula']}\nBệt: {streak}\n<i>{res['reason']}</i>", MENU_MAIN)
         return
 
     if text.startswith("/auto"):
@@ -851,10 +893,10 @@ def handle_update(upd):
         if arg == "on":
             key_update(k, lambda d: {**d, "config": {**d["config"], "auto": True, "paused": False}})
             ensure_worker(k, chat_id)
-            tg_send(chat_id, "🟢 AUTO BET BẬT!")
+            tg_kb(chat_id, "🟢 AUTO BET BẬT!", MENU_MAIN)
         elif arg == "off":
             key_update(k, lambda d: {**d, "config": {**d["config"], "auto": False}})
-            tg_send(chat_id, "🔴 Auto OFF.")
+            tg_kb(chat_id, "🔴 Auto OFF.", MENU_MAIN)
         else:
             tg_send(chat_id, "Dùng: /auto on hoặc /auto off")
         return
@@ -866,7 +908,7 @@ def handle_update(upd):
             tg_send(chat_id, "Dùng: /base 10000")
             return
         key_update(k, lambda d: {**d, "config": {**d["config"], "base_bet": v}})
-        tg_send(chat_id, f"✅ Cược gốc: {v:,}đ")
+        tg_kb(chat_id, f"✅ Cược gốc: {v:,}đ", MENU_MAIN)
         return
 
     if text.startswith("/target"):
@@ -876,7 +918,7 @@ def handle_update(upd):
             tg_send(chat_id, "Dùng: /target 50000")
             return
         key_update(k, lambda d: {**d, "config": {**d["config"], "profit_stop": v}})
-        tg_send(chat_id, f"✅ Mục tiêu lãi: {v:,}đ")
+        tg_kb(chat_id, f"✅ Mục tiêu lãi: {v:,}đ", MENU_MAIN)
         return
 
     if text.startswith("/status"):
@@ -884,8 +926,222 @@ def handle_update(upd):
             tg_send(chat_id, "Chưa có dữ liệu.")
             return
         ensure_worker(k, chat_id)
-        tg_send(chat_id, fmt_state(s))
+        tg_kb(chat_id, fmt_state(s), MENU_MAIN)
         return
+
+# ═══════ WEB LOG VIEWER (nhúng, chạy cùng bot) ═══════
+def web_main(port=8080):
+    """HTTP server đọc .data/*.json để xem log qua trình duyệt."""
+    import glob, hmac as _hmac, hashlib as _hashlib
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlparse, parse_qs
+
+    PASS = os.environ.get("DENIUS_WEB_PASS", "")
+
+    HTML = """<!DOCTYPE html>
+<html lang="vi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DENIUS BOT — Log Viewer</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'Segoe UI',system-ui,sans-serif;background:#0b0e14;color:#dbe2ef;min-height:100vh}
+.wrap{max-width:980px;margin:0 auto;padding:18px 14px 60px}
+h1{font-size:1.25rem;padding:14px 0 4px;background:linear-gradient(90deg,#4f8cff,#22d3ee);
+-webkit-background-clip:text;background-clip:text;color:transparent}
+.sub{color:#7c8aa5;font-size:.8rem;margin-bottom:14px}
+.grid{display:grid;grid-template-columns:210px 1fr;gap:14px}
+@media(max-width:640px){.grid{grid-template-columns:1fr}}
+.users{background:#11151f;border:1px solid #1d2433;border-radius:12px;padding:10px}
+.users h3{font-size:.75rem;color:#7c8aa5;text-transform:uppercase;letter-spacing:.08em;margin-bottom:8px}
+.ubtn{display:block;width:100%;text-align:left;background:#161b28;border:1px solid #232c40;color:#dbe2ef;
+border-radius:8px;padding:9px 10px;margin-bottom:6px;cursor:pointer;font-size:.85rem;transition:.15s}
+.ubtn:hover{border-color:#4f8cff}.ubtn.act{background:#1a2338;border-color:#4f8cff}
+.badge{font-size:.65rem;padding:2px 7px;border-radius:20px;margin-left:5px}
+.on{background:#0d3320;color:#34d399}.off{background:#33131a;color:#f87171}
+.card{background:#11151f;border:1px solid #1d2433;border-radius:12px;padding:14px;margin-bottom:14px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin-bottom:14px}
+.st{background:#161b28;border-radius:10px;padding:10px;text-align:center}
+.st .v{font-size:1.05rem;font-weight:700}.st .l{font-size:.68rem;color:#7c8aa5;margin-top:3px}
+.w{color:#34d399}.l{color:#f87171}.b{color:#60a5fa}.y{color:#fbbf24}
+.tabs{display:flex;gap:6px;margin-bottom:10px}
+.tab{background:#161b28;border:1px solid #232c40;color:#7c8aa5;border-radius:8px;
+padding:6px 14px;cursor:pointer;font-size:.8rem}
+.tab.act{color:#dbe2ef;border-color:#4f8cff}
+#logbox{max-height:520px;overflow-y:auto;font-family:ui-monospace,monospace;font-size:.78rem;line-height:1.5}
+.lrow{padding:5px 8px;border-bottom:1px solid #171d2b;border-radius:5px}
+.lv{display:inline-block;min-width:58px;font-weight:700;font-size:.68rem}
+.info .lv{color:#60a5fa}.success .lv{color:#34d399}.error .lv{color:#f87171}.warn .lv{color:#fbbf24}
+.ts{color:#5b6780;margin-right:7px;font-size:.7rem}
+table{width:100%;border-collapse:collapse;font-size:.78rem}
+th{color:#7c8aa5;text-align:left;padding:6px;border-bottom:1px solid #232c40;font-size:.68rem;text-transform:uppercase}
+td{padding:6px;border-bottom:1px solid #171d2b}
+tr.win td:nth-child(3){color:#34d399}tr.lose td:nth-child(3){color:#f87171}
+.auto{font-size:.7rem;color:#7c8aa5;margin-top:10px}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#34d399;margin-right:5px;
+animation:p 1.2s infinite}@keyframes p{50%{opacity:.3}}
+.empty{color:#5b6780;text-align:center;padding:30px;font-size:.85rem}
+</style></head><body><div class="wrap">
+<h1>🎱 DENIUS BOT — Web Log</h1>
+<div class="sub">Đọc trực tiếp .data/ của bot — tự refresh 5s</div>
+<div class="grid">
+<div class="users"><h3>👤 Người dùng</h3><div id="ulist"><div class="empty">…</div></div></div>
+<div>
+<div class="stats" id="stats"></div>
+<div class="card">
+<div class="tabs">
+<div class="tab act" data-t="log">📜 Log</div>
+<div class="tab" data-t="hist">🎯 Lịch sử bet</div>
+</div>
+<div id="logbox"><div class="empty">Chọn người dùng bên trái</div></div>
+<div class="auto"><span class="dot"></span>Auto-refresh mỗi 5 giây</div>
+</div>
+</div></div></div>
+<script>
+let cur=null,view='log';
+async function api(p){const r=await fetch(p);return r.json();}
+function esc(s){const d=document.createElement('div');d.textContent=s??'';return d.innerHTML;}
+function fmt(n){return (n||0).toLocaleString('vi')}
+async function loadUsers(){
+  const j=await api('/api/users');const el=document.getElementById('ulist');
+  if(!j.users.length){el.innerHTML='<div class="empty">Chưa có ai đăng nhập bot.<br>Gửi /login trong Telegram trước</div>';return}
+  el.innerHTML=j.users.map(u=>
+   `<button class="ubtn ${u.key===cur?'act':''}" onclick="pick('${u.key}')">${esc(u.nick)}${u.auto?'<span class="badge on">AUTO</span>':'<span class="badge off">OFF</span>'}<br><span style="font-size:.68rem;color:#7c8aa5">${esc(u.user)}</span></button>`).join('');
+  if(!cur||!j.users.find(u=>u.key===cur))pick(j.users[0].key);
+}
+async function pick(k){cur=k;await loadUsers();loadDetail();}
+async function loadDetail(){
+  if(!cur)return;
+  const j=await api('/api/detail?key='+cur);
+  if(j.error){document.getElementById('logbox').innerHTML='<div class="empty">'+j.error+'</div>';return}
+  const st=document.getElementById('stats');
+  const c=j.config||{};
+  st.innerHTML=`
+   <div class="st"><div class="v b">${fmt(j.balance)}đ</div><div class="l">Số dư</div></div>
+   <div class="st"><div class="v ${j.profit>=0?'w':'l'}">${(j.profit>0?'+':'')+fmt(j.profit)}đ</div><div class="l">Lãi/lỗ</div></div>
+   <div class="st"><div class="v w">${j.win}</div><div class="l">Thắng</div></div>
+   <div class="st"><div class="v l">${j.loss}</div><div class="l">Thua</div></div>
+   <div class="st"><div class="v y">${fmt(c.base_bet)}đ</div><div class="l">Cược gốc</div></div>
+   <div class="st"><div class="v ${c.auto&&!c.paused?'w':'l'}">${c.auto&&!c.paused?'ON':'OFF'}</div><div class="l">Auto</div></div>`;
+  const box=document.getElementById('logbox');
+  if(view==='log'){
+    if(!j.logs.length){box.innerHTML='<div class="empty">Chưa có log nào</div>';return}
+    box.innerHTML=j.logs.map(l=>
+     `<div class="lrow ${esc(l.level)}"><span class="ts">${esc(l.ts)}</span><span class="lv">[${esc(l.level).toUpperCase()}]</span> ${esc(l.msg)}</div>`).join('');
+  }else{
+    if(!j.history.length){box.innerHTML='<div class="empty">Chưa bet phiên nào</div>';return}
+    box.innerHTML='<table><tr><th>Phiên</th><th>Dự đoán</th><th>KQ</th><th>Xúc xắc</th><th>Tiền</th><th>Sau</th><th>Giờ</th></tr>'+
+     j.history.map(h=>
+      `<tr class="${h.win?'win':'lose'}"><td>#${h.session}</td><td>${esc(h.pred)}</td><td>${esc(h.result)} ${h.win?'✅':'❌'}</td><td>${(h.dices||[]).join('-')}</td><td>${fmt(h.amount)}đ</td><td>${fmt(h.balance_after)}đ</td><td style="color:#7c8aa5">${esc(h.ts)}</td></tr>`).join('')+'</table>';
+  }
+}
+document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{
+  document.querySelectorAll('.tab').forEach(x=>x.classList.remove('act'));
+  t.classList.add('act');view=t.dataset.t;loadDetail();});
+loadUsers();loadDetail();
+setInterval(()=>{loadUsers();loadDetail();},5000);
+</script></body></html>"""
+
+    def _auth(qs):
+        if not PASS:
+            return True
+        tok = _hmac.new(PASS.encode(), b"web", _hashlib.sha256).hexdigest()[:16]
+        return parse_qs(qs).get("t", [""])[0] == tok
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _json(self, obj, code=200):
+            b = json.dumps(obj, ensure_ascii=False).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            if PASS and u.path != "/login":
+                if not _auth(u.query):
+                    if u.path.startswith("/api/"):
+                        return self._json({"error": "unauthorized"}, 401)
+                    self.send_response(302)
+                    self.send_header("Location", "/login")
+                    self.end_headers()
+                    return
+            if u.path == "/login" and PASS:
+                q = parse_qs(u.query)
+                if _hmac.compare_digest(q.get("p", [""])[0], PASS):
+                    tok = _hmac.new(PASS.encode(), b"web", _hashlib.sha256).hexdigest()[:16]
+                    self.send_response(302)
+                    self.send_header("Location", "/?t=" + tok)
+                    self.end_headers()
+                    return
+                body = ("<form style='font-family:sans-serif;margin:80px auto;max-width:300px;text-align:center'>"
+                        "<h2>🔐 DENIUS Web</h2><input name='p' type='password' placeholder='Mật khẩu' "
+                        "style='padding:10px;width:100%;margin:14px 0;border-radius:8px;border:1px solid #ccc'>"
+                        "<button style='padding:10px 24px;border-radius:8px;border:0;background:#4f8cff;color:#fff'>Vào</button></form>").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if u.path == "/api/users":
+                users = []
+                for f in glob.glob(os.path.join(DATA_DIR, "*.json")):
+                    if os.path.basename(f) in ("user_index.json", "admin.json"):
+                        continue
+                    try:
+                        with open(f, encoding="utf-8") as fh:
+                            d = json.load(fh)
+                        if not d.get("user"):
+                            continue
+                        c = d.get("config", {})
+                        users.append({"key": os.path.basename(f)[:-5],
+                                      "user": d.get("user"),
+                                      "nick": d.get("nickname") or d.get("user"),
+                                      "auto": bool(c.get("auto")) and not c.get("paused"),
+                                      "balance": int(d.get("balance") or 0),
+                                      "profit": int(d.get("profit_total") or 0)})
+                    except Exception:
+                        continue
+                return self._json({"users": users})
+            if u.path == "/api/detail":
+                q = parse_qs(u.query)
+                key = q.get("key", [""])[0]
+                safe = os.path.basename(key + ".json")
+                f = os.path.join(DATA_DIR, safe)
+                try:
+                    with open(f, encoding="utf-8") as fh:
+                        d = json.load(fh)
+                except Exception:
+                    return self._json({"error": "not found"}, 404)
+                c = d.get("config", {})
+                return self._json({"balance": int(d.get("balance") or 0),
+                                   "profit": int(d.get("profit_total") or 0),
+                                   "win": int(d.get("win_count_total") or 0),
+                                   "loss": int(d.get("loss_count_total") or 0),
+                                   "config": c,
+                                   "logs": (d.get("logs") or [])[:150],
+                                   "history": (d.get("history") or [])[:100]})
+            if u.path in ("/", "/index.html"):
+                body = HTML.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("0.0.0.0", port), H)
+    print(f"🌐 Web Log: http://0.0.0.0:{port}" + ("  (có mật khẩu)" if PASS else "  (KHÔNG mật khẩu!)"))
+    try:
+        srv.serve_forever()
+    except Exception:
+        pass
 
 # ═══════ MAIN ═══════
 def test_engine():
@@ -906,6 +1162,10 @@ def main():
         test_engine()
         return
     print("🤖 DENIUS BOT long-poll started (Ctrl+C để dừng)")
+    web_pass = os.environ.get("DENIUS_WEB_PASS", "")
+    web_port = int(os.environ.get("DENIUS_WEB_PORT", "8080"))
+    t = threading.Thread(target=web_main, args=(web_port,), daemon=True)
+    t.start()
     offset = 0
     while True:
         try:
