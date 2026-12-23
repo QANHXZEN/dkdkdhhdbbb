@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-DENIUS BOT v10.2-MD5 — INLINE UI + MULTI-STRATEGY + 1K..1B
+A13TOOLS v11 — A13 CORE UNIFIED ENGINE + INLINE UI + MULTI-STRATEGY + 1K..1B
 Chạy:  python3 bot.py            (long-poll Telegram + worker auto + web log)
-       python3 bot.py test       (chỉ test công thức với sessions API)
+       python3 bot.py test       (chỉ test thuật toán với sessions API)
 """
 
 import base64, hashlib, json, os, random, socket, ssl, struct, sys, threading, time
@@ -52,8 +52,8 @@ DEFAULT_CFG = {
     "profit_stop": 0,
     "loss_stop": 0,
     "strategy": "martingale",      # martingale | flat | fib | dalembert | paroli
-    "engine_mode": "denius",       # denius | reverse_denius | follow_streak | anti_streak
     "stuck_mode": "follow",        # follow | skip | reset
+    "min_confidence": 45,          # A13 CORE: ngưỡng tin cậy tối thiểu
     "auto": False,
     "paused": False,
     "lose_streak": 0,
@@ -68,13 +68,6 @@ STRATEGY_LABELS = {
     "fib": "Fibonacci",
     "dalembert": "D'Alembert",
     "paroli": "Paroli (thắng ×2)",
-}
-
-ENGINE_LABELS = {
-    "denius": "DENIUS v10",
-    "reverse_denius": "Đảo DENIUS",
-    "follow_streak": "Theo bệt",
-    "anti_streak": "Bẻ bệt",
 }
 
 STUCK_LABELS = {
@@ -151,6 +144,7 @@ def key_update(key, fn):
         cfg["max_bet"] = clamp_bet(cfg.get("max_bet", MAX_BET))
         cfg["profit_stop"] = max(0, min(MAX_TARGET, int(cfg.get("profit_stop") or 0)))
         cfg["loss_stop"] = max(0, min(MAX_TARGET, int(cfg.get("loss_stop") or 0)))
+        cfg["min_confidence"] = max(0, min(100, int(cfg.get("min_confidence") or 45)))
         d["config"] = cfg
         key_save(key, d)
         return d
@@ -243,9 +237,12 @@ def fetch_sessions():
     except Exception:
         return None
 
-# ═══════ ENGINE DENIUS v10 ═══════
-MAPR = {"Tài": "TAI", "T": "TAI", "Xỉu": "XIU", "X": "XIU", "tai": "TAI", "xiu": "XIU",
-        "TAI": "TAI", "XIU": "XIU", "TÀI": "TAI", "XỈU": "XIU"}
+# ══════════════════════════════════════════════════════════════════
+# ═════════════════ A13 CORE — UNIFIED ALGORITHM ═════════════════
+# ══════════════════════════════════════════════════════════════════
+MAPR = {"Tài": "TAI", "T": "TAI", "Xỉu": "XIU", "X": "XIU",
+        "tai": "TAI", "xiu": "XIU", "TAI": "TAI", "XIU": "XIU",
+        "TÀI": "TAI", "XỈU": "XIU"}
 
 def map_result(raw):
     return MAPR.get(str(raw or "").strip())
@@ -279,32 +276,32 @@ def find_session(sessions, sid):
             return row
     return None
 
-def denius_compute(sessions, latest_id, engine_mode="denius"):
-    out = {"ok": False, "skip": True, "prediction": None, "current": latest_id + 1, "prev": latest_id,
-           "s22": latest_id - GAME["b_offset"], "A": 0, "B": 0, "K": 0, "R": 0, "formula": "",
-           "streak": 0, "streak_side": None, "bExact": False, "bActual": 0,
-           "bet_triggered": False, "bet_result": None, "reason": "Không đủ dữ liệu", "mode": engine_mode}
+def _a13_axes(sessions, latest_id, offset=22):
+    """Tính 3 trục tín hiệu: A, B, K, R + streak"""
+    out = {"ok": False, "A": 0, "B": 0, "K": 0, "R": 0,
+           "streak": 0, "streak_side": None, "prev_side": None,
+           "bActual": 0, "reason": ""}
     prev = find_session(sessions, latest_id)
     if not prev:
-        out["reason"] = f"Không tìm phiên trước #{latest_id}"
+        out["reason"] = f"Không tìm phiên #{latest_id}"
         return out
     prev_side = map_result(prev.get("resultTruyenThong"))
     if prev_side is None:
         out["reason"] = f"Phiên #{latest_id} chưa có kết quả"
         return out
+    out["prev_side"] = prev_side
 
     dices = prev.get("dices") or [0, 0, 0]
     A = int(dices[0] or 0) + (latest_id % 10)
     out["A"] = A
 
-    brow = find_session(sessions, latest_id - GAME["b_offset"])
+    brow = find_session(sessions, latest_id - offset)
     if brow:
-        out["bExact"] = True
-        out["bActual"] = latest_id - GAME["b_offset"]
+        out["bActual"] = latest_id - offset
     else:
         cand = [r for r in sessions if int(r.get("id", 0)) < latest_id]
         if not cand:
-            out["reason"] = f"Không tìm phiên thứ 22 (#{out['s22']})"
+            out["reason"] = f"Không tìm phiên thứ {offset} (#{latest_id - offset})"
             return out
         brow = min(cand, key=lambda r: int(r["id"]))
         out["bActual"] = int(brow["id"])
@@ -319,74 +316,143 @@ def denius_compute(sessions, latest_id, engine_mode="denius"):
     else:
         K, R = 0, 0
     out["K"], out["R"] = K, R
-    out["formula"] = f"B({B}) vs A({A}) → K={K} → R={R}"
 
     side, ln = count_streak(sessions)
     out["streak"], out["streak_side"] = ln, side
-
-    pred, skip, reason = None, False, ""
-    if engine_mode == "follow_streak":
-        pred = side or prev_side
-        reason = f"Theo bệt ({pred}, chuỗi {ln})"
-    elif engine_mode == "anti_streak":
-        base_side = side or prev_side
-        pred = "XIU" if base_side == "TAI" else "TAI"
-        reason = f"Bẻ bệt ({base_side} → {pred})"
-    else:
-        if R == 4:
-            skip, reason = True, "R=4 → BỎ TAY"
-        elif R == 5:
-            pred, reason = prev_side, f"R=5 → theo phiên trước ({prev_side})"
-        elif 0 <= R < 10:
-            pred = "XIU" if prev_side == "TAI" else "TAI"
-            reason = f"R={R} (<10, khác 4,5) → bẻ phiên trước ({prev_side} → {pred})"
-        elif R >= 10:
-            pred = "XIU" if R % 2 == 0 else "TAI"
-            reason = f"R={R} ≥10 → {'chẵn' if R % 2 == 0 else 'lẻ'} → {pred}"
-        else:
-            pred = "XIU" if abs(R) % 2 == 0 else "TAI"
-            reason = f"R={R} (âm) → |R|={abs(R)} {'chẵn' if abs(R) % 2 == 0 else 'lẻ'} → {pred}"
-
-        if not skip and pred and ln >= 2 and side:
-            if pred != side:
-                out["bet_triggered"] = True
-                np_ = "TAI" if K % 2 == 0 else "XIU"
-                out["bet_result"] = np_
-                reason += f" | BẺ BỆT (bệt {side} ×{ln}): K={K} → {np_}"
-                pred = np_
-            else:
-                reason += f" | Đang bệt {side} ×{ln}"
-
-        if engine_mode == "reverse_denius" and not skip and pred:
-            pred = "XIU" if pred == "TAI" else "TAI"
-            reason += f" | Đảo DENIUS → {pred}"
-
-    out["ok"] = (pred is not None or skip)
-    out["skip"] = skip
-    out["prediction"] = pred
-    out["reason"] = reason
+    out["ok"] = True
     return out
 
-def calc_bet_amount(cfg, bal):
+def _a13_confidence(axes, history=None):
+    """Điểm tin cậy 0-100"""
+    conf = 50
+    R = axes["R"]
+    ln = axes["streak"]
+    ar = abs(R)
+    if ar >= 10:
+        conf += 25
+    elif ar >= 6:
+        conf += 18
+    elif ar >= 3:
+        conf += 10
+    elif ar == 0:
+        conf -= 15
+
+    if ln >= 5:
+        conf += 20
+    elif ln >= 3:
+        conf += 14
+    elif ln >= 2:
+        conf += 8
+
+    if history:
+        recent = history[:12]
+        if recent:
+            wins = sum(1 for h in recent if h.get("win"))
+            wr = wins / len(recent)
+            if wr >= 0.65:
+                conf += 12
+            elif wr >= 0.55:
+                conf += 6
+            elif wr <= 0.35:
+                conf -= 12
+            elif wr <= 0.45:
+                conf -= 6
+    return max(0, min(100, conf))
+
+def a13_compute(sessions, latest_id, cfg=None, history=None):
+    """A13 CORE — thuật toán hợp nhất"""
+    cfg = cfg or {}
+    offset = GAME["b_offset"]
+    out = {
+        "ok": False, "skip": True, "prediction": None,
+        "confidence": 0, "formula": "", "reason": "",
+        "current": latest_id + 1, "prev": latest_id,
+        "s22": latest_id - offset,
+        "A": 0, "B": 0, "K": 0, "R": 0,
+        "streak": 0, "streak_side": None,
+        "bet_triggered": False, "bet_result": None,
+    }
+
+    axes = _a13_axes(sessions, latest_id, offset)
+    out.update({k: axes[k] for k in ("A", "B", "K", "R", "streak", "streak_side")})
+    out["formula"] = f"B({axes['B']}) vs A({axes['A']}) → K={axes['K']} → R={axes['R']}"
+    if not axes["ok"]:
+        out["reason"] = axes["reason"]
+        return out
+
+    prev_side = axes["prev_side"]
+    side, ln = axes["streak_side"], axes["streak"]
+    K, R = axes["K"], axes["R"]
+
+    pred = None
+    skip = False
+    parts = []
+
+    if R == 4:
+        skip = True
+        parts.append("R=4 → nhiễu, BỎ TAY")
+    elif R == 5:
+        pred = prev_side
+        parts.append(f"R=5 → theo phiên trước ({prev_side})")
+    elif 0 <= R < 10:
+        pred = "XIU" if prev_side == "TAI" else "TAI"
+        parts.append(f"R={R} → bẻ phiên trước ({prev_side}→{pred})")
+    elif R >= 10:
+        pred = "XIU" if R % 2 == 0 else "TAI"
+        parts.append(f"R={R}≥10 → {'chẵn' if R % 2 == 0 else 'lẻ'}→{pred}")
+    else:
+        pred = "XIU" if abs(R) % 2 == 0 else "TAI"
+        parts.append(f"R={R}<0 → |R|={abs(R)} {'chẵn' if abs(R) % 2 == 0 else 'lẻ'}→{pred}")
+
+    if not skip and pred and ln >= 2 and side:
+        if pred != side:
+            out["bet_triggered"] = True
+            np_ = "TAI" if K % 2 == 0 else "XIU"
+            out["bet_result"] = np_
+            parts.append(f"BẺ BỆT (bệt {side}×{ln}): K={K}→{np_}")
+            pred = np_
+        else:
+            parts.append(f"đang bệt {side}×{ln}, tín hiệu thuận")
+
+    conf = _a13_confidence(axes, history)
+    out["confidence"] = conf
+
+    min_conf = int(cfg.get("min_confidence") or 45)
+    if not skip and pred and conf < min_conf:
+        parts.append(f"conf={conf}% < {min_conf}% → BỎ TAY")
+        skip = True
+        pred = None
+
+    out["skip"] = skip
+    out["prediction"] = pred
+    out["ok"] = True
+    out["reason"] = " | ".join(parts) if parts else "Không tín hiệu"
+    return out
+
+def a13_size(cfg, bal, streak_loss, streak_win, streak_bet):
+    """Kích thước cược thích ứng"""
     base = clamp_bet(cfg.get("base_bet") or 10_000)
     cap = clamp_bet(cfg.get("max_bet") or MAX_BET)
     strat = cfg.get("strategy") or "martingale"
-    bst = int(cfg.get("bet_streak") or 0)
-    wst = int(cfg.get("win_streak") or 0)
 
     if strat == "flat":
         amt = base
     elif strat == "fib":
         fib = [1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987]
-        idx = min(bst, len(fib) - 1)
+        idx = min(streak_bet, len(fib) - 1)
         amt = base * fib[idx]
     elif strat == "dalembert":
-        units = max(1, 1 + bst - (wst // 2))
+        units = max(1, 1 + streak_loss - (streak_win // 2))
         amt = base * units
     elif strat == "paroli":
-        amt = base * (2 ** min(wst, 6))
+        amt = base * (2 ** min(streak_win, 6))
     else:
-        amt = base * (2 ** min(bst, 30))
+        amt = base * (2 ** min(streak_bet, 30))
+
+    if streak_loss >= 5:
+        amt = int(amt * 0.5)
+    elif streak_win >= 3:
+        amt = int(amt * 1.25)
 
     amt = min(amt, cap)
     if bal > 0:
@@ -520,7 +586,7 @@ def do_ws_bet(key, s, actions):
     ws = TinyWS(GAME["ws_host"], 443, GAME["ws_path"].rstrip("/") + "/?EIO=4&transport=websocket",
                 ["Authorization: Bearer " + s["token"]])
     if not ws.connect():
-        key_log(key, "error", f"[V10-WS] ❌ Connect fail: {ws.error}")
+        key_log(key, "error", f"[A13-WS] ❌ Connect fail: {ws.error}")
         return False, "Connect: " + ws.error
 
     auth = json.dumps({"token": s["token"]}, ensure_ascii=False)
@@ -578,8 +644,8 @@ def do_ws_bet(key, s, actions):
                         stage = "bet_sent"
                         ws.send_raw("42/txmd5," + json.dumps(["bet", {"type": side, "amount": amount}], ensure_ascii=False))
                         done = True
-                        key_log(key, "success", f"[V10-WS] 💰 Bet SENT MD5: #{ps} {side} {amount:,}")
-                        actions.append({"type": "bet", "msg": f"💰 Bet MD5 #{ps} {side} {amount:,}đ"})
+                        key_log(key, "success", f"[A13-WS] 💰 Bet SENT #{ps} {side} {amount:,}")
+                        actions.append({"type": "bet", "msg": f"💰 Bet #{ps} {side} {amount:,}đ"})
                         key_update(key, lambda dd: {**dd, "bet_session": ps, "bet_amount": amount})
                         w2 = time.time() + 2
                         while time.time() < w2:
@@ -603,17 +669,17 @@ def do_ws_bet(key, s, actions):
                                 except Exception:
                                     continue
                                 if isinstance(m2, list) and m2 and m2[0] == "bet-result":
-                                    key_log(key, "success", "[V10-WS] ✅ Bet ACK")
+                                    key_log(key, "success", "[A13-WS] ✅ Bet ACK")
                                     if isinstance(m2[1], dict) and "postBalance" in m2[1]:
                                         pb = m2[1]["postBalance"]
                                         key_update(key, lambda dd: {**dd, "last_post_balance": pb})
-                        return True, "Bet sent + ack MD5"
+                        return True, "Bet sent + ack"
                 if ev == "session-result":
                     return False, "Session settled before bet"
         reason = f"Timeout 8s — stage={stage}"
         if joined and not saw_betting:
             reason += " (không bắt được BETTING)"
-        key_log(key, "error", "[V10-WS] ❌ " + reason)
+        key_log(key, "error", "[A13-WS] ❌ " + reason)
         return False, reason
     finally:
         ws.close()
@@ -655,7 +721,7 @@ def worker_step(key):
     data = fetch_sessions()
     if not data or not data.get("list"):
         if time.time() - float(s.get("last_api_fail_log") or 0) > 60:
-            key_log(key, "warn", "[V10] ⚠️ sessions API fail MD5")
+            key_log(key, "warn", "[A13] ⚠️ sessions API fail")
             key_update(key, lambda d: {**d, "last_api_fail_log": time.time()})
         return actions
     sessions = data["list"]
@@ -671,7 +737,7 @@ def worker_step(key):
     last_id = int(s.get("last_session_id") or 0)
     if last_id == 0:
         key_update(key, lambda d: {**d, "last_session_id": latest_id})
-        key_log(key, "info", f"[V10] 📡 Baseline MD5 #{latest_id}")
+        key_log(key, "info", f"[A13] 📡 Baseline #{latest_id}")
         return actions
 
     if latest_id > last_id:
@@ -690,7 +756,7 @@ def worker_step(key):
                 pred = s["pending_pred"]
                 bet_placed = int(s.get("bet_session") or 0) == sid
                 if not bet_placed:
-                    key_log(key, "error", f"[V10] ⚠️ Phiên MD5 #{sid} KHÔNG đặt được cược")
+                    key_log(key, "error", f"[A13] ⚠️ Phiên #{sid} KHÔNG đặt được cược")
                     key_update(key, _clear_pending)
                     s = key_load(key)
                     continue
@@ -742,7 +808,7 @@ def worker_step(key):
 
                 key_update(key, settle)
                 icon = "✅" if win else "❌"
-                log = f"{icon} MD5 #{sid}: {pred} → {result} ({'-'.join(map(str, dices))})" + (" 🎰" if jackpot else "")
+                log = f"{icon} #{sid}: {pred} → {result} ({'-'.join(map(str, dices))})" + (" 🎰" if jackpot else "")
                 key_log(key, "success" if win else "error", log)
                 actions.append({"type": "result", "msg": log})
                 s = key_load(key)
@@ -758,33 +824,39 @@ def worker_step(key):
         stuck = cfg.get("stuck_pred")
         stuck_mode = cfg.get("stuck_mode") or "follow"
         should_log = int(s.get("last_compute_id") or 0) != latest_id
+        conf_shown = 0
 
         if stuck in ("Tài", "T", "Xỉu", "X") and stuck_mode == "follow":
             pred_str = "Tài" if stuck in ("Tài", "T") else "Xỉu"
+            conf_shown = 100
         else:
             if stuck and stuck_mode == "reset":
                 key_update(key, lambda d: {**d, "config": {**d["config"], "stuck_pred": None, "bet_streak": 0, "lose_streak": 0}})
                 s = key_load(key)
                 cfg = s.get("config", {})
-            res = denius_compute(sessions, latest_id, cfg.get("engine_mode") or "denius")
+            res = a13_compute(sessions, latest_id, cfg, s.get("history"))
             if res["skip"] or res["prediction"] is None:
                 if should_log:
-                    key_log(key, "info", f"[V10] ⏭ BỎ TAY MD5 #{latest_id+1} — {res['reason']}")
+                    key_log(key, "info", f"[A13] ⏭ BỎ TAY #{latest_id+1} — {res['reason']}")
                     key_update(key, lambda d: {**d, "last_compute_id": latest_id})
                 return actions
             pred_str = "Tài" if res["prediction"] == "TAI" else "Xỉu"
+            conf_shown = res["confidence"]
 
         bal = int(s.get("balance") or 0)
         if bal < MIN_BET:
             key_update(key, lambda d: {**d, "config": {**d["config"], "auto": False, "paused": True}})
-            key_log(key, "error", f"[V10] 🛑 Balance < {MIN_BET:,}đ — dừng auto")
+            key_log(key, "error", f"[A13] 🛑 Balance < {MIN_BET:,}đ — dừng auto")
             return actions
 
-        amount = calc_bet_amount(cfg, bal)
+        amount = a13_size(cfg, bal,
+                          int(cfg.get("lose_streak") or 0),
+                          int(cfg.get("win_streak") or 0),
+                          int(cfg.get("bet_streak") or 0))
         key_update(key, lambda d: {**d, "pending_pred": pred_str, "pending_session": latest_id + 1,
                                    "pending_bet_amount": amount, "last_compute_id": latest_id})
         if should_log:
-            log = f"[V10] 🎯 MD5 #{latest_id+1}: {pred_str} | {fmt_short(amount)} ({STRATEGY_LABELS.get(cfg.get('strategy'), 'martingale')})"
+            log = f"[A13] 🎯 #{latest_id+1}: {pred_str} | Conf={conf_shown}% | {fmt_short(amount)} ({STRATEGY_LABELS.get(cfg.get('strategy'), 'martingale')})"
             key_log(key, "info", log)
             actions.append({"type": "predict", "msg": log})
         s = key_load(key)
@@ -817,7 +889,7 @@ def worker_loop(key, tg_cb=None):
                         except Exception:
                             pass
         except Exception as e:
-            key_log(key, "error", f"[V10] 💥 {e}")
+            key_log(key, "error", f"[A13] 💥 {e}")
         time.sleep(1)
 
 WORKERS = {}
@@ -878,7 +950,7 @@ def kb_home(s):
     return [
         [
             {"text": "🟢 BẬT AUTO" if not auto_on else "🔴 TẮT AUTO", "callback_data": f"ui:auto:{'off' if auto_on else 'on'}"},
-            {"text": "🎯 Soi cầu", "callback_data": "ui:pred"},
+            {"text": "🧠 Soi cầu A13", "callback_data": "ui:menu_a13"},
         ],
         [
             {"text": f"🎲 Cược: {fmt_short(cfg.get('base_bet', 10000))}", "callback_data": "ui:menu_base"},
@@ -886,11 +958,11 @@ def kb_home(s):
         ],
         [
             {"text": f"📈 Vốn: {STRATEGY_LABELS.get(cfg.get('strategy'), 'martingale')}", "callback_data": "ui:menu_strat"},
-            {"text": f"🧠 Cầu: {ENGINE_LABELS.get(cfg.get('engine_mode'), 'denius')}", "callback_data": "ui:menu_engine"},
+            {"text": "🛡️ Cắt lỗ & Trần", "callback_data": "ui:menu_risk"},
         ],
         [
-            {"text": "🛡️ Cắt lỗ & Trần", "callback_data": "ui:menu_risk"},
             {"text": "📜 Lịch sử & Log", "callback_data": "ui:hist"},
+            {"text": "🧠 Cấu hình AI", "callback_data": "ui:menu_ai"},
         ],
         [
             {"text": "🔄 Làm mới", "callback_data": "ui:home"},
@@ -928,14 +1000,6 @@ def kb_strat(cur):
     rows.append([{"text": "« Menu", "callback_data": "ui:home"}])
     return rows
 
-def kb_engine(cur):
-    rows = [
-        [{"text": ("✅ " if cur == k else "") + v, "callback_data": f"ui:set_engine:{k}"}]
-        for k, v in ENGINE_LABELS.items()
-    ]
-    rows.append([{"text": "« Menu", "callback_data": "ui:home"}])
-    return rows
-
 def kb_risk(cfg):
     sm = cfg.get("stuck_mode") or "follow"
     return [
@@ -958,6 +1022,21 @@ def kb_risk(cfg):
         [{"text": "« Menu", "callback_data": "ui:home"}],
     ]
 
+def kb_ai(cfg):
+    mc = int(cfg.get("min_confidence") or 45)
+    return [
+        [
+            {"text": ("✅ " if mc == 30 else "") + "30% (Liều)", "callback_data": "ui:set_conf:30"},
+            {"text": ("✅ " if mc == 45 else "") + "45% (Cân bằng)", "callback_data": "ui:set_conf:45"},
+        ],
+        [
+            {"text": ("✅ " if mc == 60 else "") + "60% (Chắc)", "callback_data": "ui:set_conf:60"},
+            {"text": ("✅ " if mc == 75 else "") + "75% (Rất chắc)", "callback_data": "ui:set_conf:75"},
+        ],
+        [{"text": "✍️ Nhập ngưỡng tùy chỉnh (0-100)", "callback_data": "ui:ask_conf"}],
+        [{"text": "« Menu", "callback_data": "ui:home"}],
+    ]
+
 def fmt_home(s):
     cfg = s.get("config", {})
     w = int(s.get("win_count_total") or 0)
@@ -974,7 +1053,7 @@ def fmt_home(s):
         f"⚙️ Auto: <b>{'🟢 ON' if auto_on else '🔴 OFF'}</b>",
         f"🎲 Cược gốc: <b>{int(cfg.get('base_bet') or 0):,}đ</b> | Trần: <b>{fmt_short(cfg.get('max_bet') or MAX_BET)}</b>",
         f"🎯 Mục tiêu: <b>{f'+{target:,}đ' if target else 'Không'}</b> | Cắt lỗ: <b>{f'-{loss_stop:,}đ' if loss_stop else 'Không'}</b>",
-        f"📈 Vốn: <b>{STRATEGY_LABELS.get(cfg.get('strategy'), 'martingale')}</b> | Cầu: <b>{ENGINE_LABELS.get(cfg.get('engine_mode'), 'denius')}</b>",
+        f"📈 Vốn: <b>{STRATEGY_LABELS.get(cfg.get('strategy'), 'martingale')}</b> | 🧠 A13 CORE (Conf≥{cfg.get('min_confidence', 45)}%)",
         f"🔥 Lose: {cfg.get('lose_streak', 0)} | Win: {cfg.get('win_streak', 0)} | Bet streak: {cfg.get('bet_streak', 0)}",
     ]
     if s.get("pending_pred"):
@@ -1088,19 +1167,6 @@ def handle_callback(cb):
         render_ui(chat_id, uid, msg_id, f"✅ Chiến thuật vốn: <b>{STRATEGY_LABELS.get(st, st)}</b>")
         return
 
-    if data == "ui:menu_engine":
-        cur = s.get("config", {}).get("engine_mode", "denius")
-        tg_answer_cb(cb["id"])
-        tg_edit(chat_id, msg_id, "🧠 <b>Chọn chế độ soi cầu</b>", kb_engine(cur))
-        return
-    if data.startswith("ui:set_engine:"):
-        em = data.split(":")[2]
-        if em in ENGINE_LABELS:
-            key_update(k, lambda d: {**d, "config": {**d.get("config", {}), "engine_mode": em}})
-        tg_answer_cb(cb["id"], ENGINE_LABELS.get(em, em))
-        render_ui(chat_id, uid, msg_id, f"✅ Chế độ cầu: <b>{ENGINE_LABELS.get(em, em)}</b>")
-        return
-
     if data == "ui:menu_risk":
         tg_answer_cb(cb["id"])
         tg_edit(chat_id, msg_id, "🛡️ <b>Cắt lỗ, Trần cược & Xử lý kẹt</b>", kb_risk(s.get("config", {})))
@@ -1130,6 +1196,58 @@ def handle_callback(cb):
         render_ui(chat_id, uid, msg_id, f"✅ Xử lý kẹt: <b>{STUCK_LABELS.get(sm, sm)}</b>")
         return
 
+    # ═══════ A13 CORE UI ═══════
+    if data == "ui:menu_ai":
+        tg_answer_cb(cb["id"])
+        tg_edit(chat_id, msg_id,
+                f"🧠 <b>Cấu hình A13 CORE</b>\nNgưỡng tin cậy tối thiểu: <b>{int(s.get('config',{}).get('min_confidence',45))}%</b>\n"
+                f"<i>Confidence thấp hơn ngưỡng → tự động BỎ TAY để tránh thua.</i>",
+                kb_ai(s.get("config", {})))
+        return
+    if data == "ui:ask_conf":
+        set_awaiting(uid, "conf")
+        tg_answer_cb(cb["id"])
+        tg_edit(chat_id, msg_id, "✍️ <b>Nhập ngưỡng tin cậy (0-100)</b>\nVD: <code>55</code>", [[{"text": "« Quay lại", "callback_data": "ui:menu_ai"}]])
+        return
+    if data.startswith("ui:set_conf:"):
+        v = max(0, min(100, int(data.split(":")[2])))
+        key_update(k, lambda d: {**d, "config": {**d.get("config", {}), "min_confidence": v}})
+        tg_answer_cb(cb["id"], f"Ngưỡng conf: {v}%")
+        render_ui(chat_id, uid, msg_id, f"✅ Ngưỡng tin cậy: <b>{v}%</b>")
+        return
+
+    if data == "ui:menu_a13":
+        tg_answer_cb(cb["id"])
+        data_api = fetch_sessions()
+        if not data_api or not data_api.get("list"):
+            render_ui(chat_id, uid, msg_id, "⚠️ Không lấy được dữ liệu phiên.")
+            return
+        sessions = data_api["list"]
+        latest = 0
+        for row in sessions:
+            if map_result(row.get("resultTruyenThong")) is not None:
+                latest = int(row["id"])
+                break
+        res = a13_compute(sessions, latest, s.get("config", {}), s.get("history"))
+        if res["skip"] or res["prediction"] is None:
+            txt = (f"🧠 <b>A13 CORE — Phiên #{latest+1}</b>\n"
+                   f"⏭ <b>BỎ TAY</b>\n"
+                   f"A={res['A']} B={res['B']} K={res['K']} R={res['R']} | bệt {res['streak_side']}×{res['streak']}\n"
+                   f"<i>{res['reason']}</i>")
+        else:
+            pred = "TÀI 🟢" if res["prediction"] == "TAI" else "XỈU 🔴"
+            amt = a13_size(s.get("config", {}), int(s.get("balance") or 0),
+                           int(s.get("config", {}).get("lose_streak") or 0),
+                           int(s.get("config", {}).get("win_streak") or 0),
+                           int(s.get("config", {}).get("bet_streak") or 0))
+            txt = (f"🧠 <b>A13 CORE — Phiên #{latest+1}</b>\n"
+                   f"🎯 <b>{pred}</b> | Confidence: <b>{res['confidence']}%</b>\n"
+                   f"A={res['A']} B={res['B']} K={res['K']} R={res['R']} | bệt {res['streak_side']}×{res['streak']}\n"
+                   f"Gợi ý cược: <b>{amt:,}đ</b>\n"
+                   f"<i>{res['reason']}</i>")
+        tg_edit(chat_id, msg_id, txt, [[{"text": "🔄 Soi lại", "callback_data": "ui:menu_a13"}, {"text": "« Menu", "callback_data": "ui:home"}]])
+        return
+
     if data.startswith("ui:auto:"):
         mode = data.split(":")[2]
         if not s.get("token"):
@@ -1147,36 +1265,10 @@ def handle_callback(cb):
             render_ui(chat_id, uid, msg_id, "🔴 AUTO BET ĐÃ TẮT.")
         return
 
-    if data == "ui:pred":
-        tg_answer_cb(cb["id"])
-        data_api = fetch_sessions()
-        if not data_api or not data_api.get("list"):
-            render_ui(chat_id, uid, msg_id, "⚠️ Không lấy được dữ liệu phiên.")
-            return
-        sessions = data_api["list"]
-        latest = 0
-        for row in sessions:
-            if map_result(row.get("resultTruyenThong")) is not None:
-                latest = int(row["id"])
-                break
-        em = s.get("config", {}).get("engine_mode", "denius")
-        res = denius_compute(sessions, latest, em)
-        if res["skip"] or res["prediction"] is None:
-            txt = f"⏭ <b>MD5 #{latest+1}: BỎ TAY</b>\n<i>{res['reason']}</i>"
-        else:
-            pred = "TÀI 🟢" if res["prediction"] == "TAI" else "XỈU 🔴"
-            amt = calc_bet_amount(s.get("config", {}), int(s.get("balance") or 0))
-            txt = (f"🎯 <b>MD5 #{latest+1}: {pred}</b>\n"
-                   f"Chế độ: <b>{ENGINE_LABELS.get(em, em)}</b> | Gợi ý cược: <b>{amt:,}đ</b>\n"
-                   f"A={res['A']} B={res['B']} K={res['K']} R={res['R']}\n"
-                   f"<i>{res['reason']}</i>")
-        tg_edit(chat_id, msg_id, txt, [[{"text": "🔄 Soi lại", "callback_data": "ui:pred"}, {"text": "« Menu", "callback_data": "ui:home"}]])
-        return
-
     if data == "ui:hist":
         tg_answer_cb(cb["id"])
         hist = (s.get("history") or [])[:8]
-        logs = (s.get("logs") or [])[:5]
+        logs = (s.get("logs") or [])[:8]
         lines = ["📜 <b>LỊCH SỬ GẦN NHẤT</b>"]
         if hist:
             for h in hist:
@@ -1242,9 +1334,19 @@ def handle_update(upd):
         render_ui(chat_id, uid, notice=f"✅ Đăng nhập <b>{res['nickname']}</b> thành công!")
         return
 
-    if awaiting in ("base", "target", "loss"):
+    if awaiting in ("base", "target", "loss", "conf"):
         set_awaiting(uid, None)
         k = resolve_key(uid)
+        if awaiting == "conf":
+            try:
+                v = int(float(text))
+            except Exception:
+                render_ui(chat_id, uid, notice="⚠️ Giá trị không hợp lệ.")
+                return
+            v = max(0, min(100, v))
+            key_update(k, lambda d: {**d, "config": {**d.get("config", {}), "min_confidence": v}})
+            render_ui(chat_id, uid, notice=f"✅ Ngưỡng tin cậy: <b>{v}%</b>")
+            return
         val = parse_money_vn(text)
         if not k or val is None:
             render_ui(chat_id, uid, notice="⚠️ Giá trị không hợp lệ.")
@@ -1267,12 +1369,12 @@ def handle_update(upd):
 
 # ═══════ WEB LOG VIEWER ═══════
 def web_main(port=8080):
-    import glob, hmac as _hmac, hashlib as _hashlib
+    import glob
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from urllib.parse import urlparse, parse_qs
+    from urllib.parse import urlparse
 
     PASS = os.environ.get("DENIUS_WEB_PASS", "")
-    HTML = """<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DENIUS BOT</title><style>body{font-family:system-ui;background:#0b0e14;color:#dbe2ef;padding:20px}pre{background:#11151f;padding:12px;border-radius:10px;overflow:auto}</style></head><body><h2>DENIUS BOT Web Log</h2><div id="app">Loading...</div><script>async function r(){const j=await(await fetch('/api/users')).json();document.getElementById('app').innerHTML='<pre>'+JSON.stringify(j,null,2)+'</pre>';}r();setInterval(r,5000);</script></body></html>"""
+    HTML = """<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>A13TOOLS</title><style>body{font-family:system-ui;background:#0b0e14;color:#dbe2ef;padding:20px}pre{background:#11151f;padding:12px;border-radius:10px;overflow:auto}</style></head><body><h2>A13TOOLS Web Log</h2><div id="app">Loading...</div><script>async function r(){const j=await(await fetch('/api/users')).json();document.getElementById('app').innerHTML='<pre>'+JSON.stringify(j,null,2)+'</pre>';}r();setInterval(r,5000);</script></body></html>"""
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a): pass
@@ -1306,14 +1408,15 @@ def test_engine():
         return
     sessions = data["list"]
     latest = max((int(r["id"]) for r in sessions if map_result(r.get("resultTruyenThong")) is not None), default=0)
-    print(json.dumps(denius_compute(sessions, latest), ensure_ascii=False, indent=1))
+    res = a13_compute(sessions, latest, DEFAULT_CFG)
+    print(json.dumps(res, ensure_ascii=False, indent=1))
 
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "test":
         test_engine()
         return
-    print("🤖 DENIUS BOT v10.2 started")
-    web_port = int(os.environ.get("DENIUS_WEB_PORT", "8080"))
+    print("🤖 A13TOOLS v11 — A13 CORE UNIFIED ENGINE started")
+    web_port = int(os.environ.get("A13_WEB_PORT", os.environ.get("DENIUS_WEB_PORT", "8080")))
     threading.Thread(target=web_main, args=(web_port,), daemon=True).start()
     offset = 0
     while True:
