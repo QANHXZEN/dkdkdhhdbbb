@@ -82,7 +82,7 @@ MAX_BET          = 10_000
 STAKE_PCT        = 0.02   # cược = 2% vốn hiện tại, làm tròn 1.000, kẹp trong [MIN_BET, MAX_BET]
 LOSS_STREAK_REST = 3      # thua liên tiếp 3 tay -> nghỉ
 REST_SESSIONS    = 3      # nghỉ 3 phiên
-MAX_BETS_PER_RUN = 150    # tối đa 150 lệnh mỗi lần chạy
+MAX_BETS_PER_RUN = 300000    # tối đa 150 lệnh mỗi lần chạy
 DEFAULT_TP_PCT   = 0.20   # Enter bỏ trống: chốt lãi ở +20% vốn đầu
 DEFAULT_SL_PCT   = 0.20   # Enter bỏ trống: dừng lỗ ở -20% vốn đầu
 PAPER_START      = 200_000
