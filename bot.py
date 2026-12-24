@@ -570,56 +570,35 @@ app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")
 
-STATE = {
-    "running": False, "mode": "paper", "nickname": "", "balance": None,
-    "initial": None, "take_profit": 0, "stop_loss": 0, "started_at": None,
-    "error": "", "bets": 0, "wins": 0, "losses": 0, "logs": []
-}
+STATE = {"running": False, "nickname": "", "balance": None, "initial": None,
+         "bets": 0, "wins": 0, "losses": 0, "error": "", "logs": []}
 LOCK = threading.RLock()
 BOT_THREAD = None
-LOG_QUEUE = queue.Queue(maxsize=500)
+BOT_INSTANCE = None
+
 
 def add_log(message):
     with LOCK:
         STATE["logs"].append(str(message))
         STATE["logs"] = STATE["logs"][-250:]
-    try:
-        LOG_QUEUE.put_nowait(str(message))
-    except queue.Full:
-        pass
 
-def require_login(fn):
-    @wraps(fn)
-    def wrapped(*args, **kwargs):
-        if not session.get("authenticated"):
-            return redirect(url_for("index"))
-        return fn(*args, **kwargs)
-    return wrapped
 
-def run_bot(config):
-    client = None
+def run_bot(client, initial, take_profit, stop_loss):
+    global BOT_INSTANCE
     try:
         engine.STOP_EVENT.clear()
         engine.LOG_CALLBACK = add_log
-        if config["mode"] == "paper":
-            client = engine.PaperClient(config["paper_start"])
-        else:
-            client = engine.LiveClient(config["username"], config["password"])
-            add_log("Đang đăng nhập tài khoản...")
-            client.login()
-        initial = client.balance()
-        if initial is None:
-            raise RuntimeError("Không đọc được số dư ban đầu.")
-        tp = int(initial * engine.DEFAULT_TP_PCT) if config["tp"] is None else config["tp"]
-        sl = int(initial * engine.DEFAULT_SL_PCT) if config["sl"] is None else config["sl"]
-        bot = engine.Bot(client, initial, tp, sl)
+        bot = engine.Bot(client, initial, take_profit, stop_loss)
+        BOT_INSTANCE = bot
         with LOCK:
-            STATE.update(running=True, mode=config["mode"], nickname=getattr(client, "nickname", "CHẠY THỬ"),
-                         balance=initial, initial=initial, take_profit=tp, stop_loss=sl,
-                         started_at=time.strftime("%Y-%m-%d %H:%M:%S"), error="")
+            STATE.update(running=True, nickname=client.nickname, balance=initial,
+                         initial=initial, error="", bets=0, wins=0, losses=0)
+        add_log(f"Đăng nhập thành công: {client.nickname}")
         add_log(f"Số dư ban đầu: {initial:,} VNĐ")
-        add_log(f"Chế độ: {'CHẠY THỬ - vốn ảo' if client.paper else 'ĐÁNH THẬT'}")
-        add_log(f"Cược phẳng {engine.STAKE_PCT:.0%} vốn, giới hạn {engine.MAX_BETS_PER_RUN} lệnh.")
+        add_log(f"Chốt lãi: {'+' + format(take_profit, ',') if take_profit else 'TẮT'} | "
+                f"Dừng lỗ: {'-' + format(stop_loss, ',') if stop_loss else 'TẮT'}")
+        add_log(f"Cược phẳng {engine.STAKE_PCT:.0%} vốn ({engine.MIN_BET:,}-{engine.MAX_BET:,}), không gấp thếp.")
+        add_log("AUTO BET đã khởi chạy. Đang chờ phiên mới...")
         bot.run()
         bot.summary()
         with LOCK:
@@ -631,152 +610,120 @@ def run_bot(config):
     finally:
         with LOCK:
             STATE["running"] = False
+            if BOT_INSTANCE:
+                STATE.update(balance=BOT_INSTANCE.balance, bets=BOT_INSTANCE.n_bets,
+                             wins=BOT_INSTANCE.n_wins, losses=BOT_INSTANCE.n_losses)
         engine.STOP_EVENT.set()
         add_log("Bot đã dừng.")
 
+
 @app.get("/")
 def index():
-    if session.get("authenticated"):
-        return redirect(url_for("dashboard"))
+    if session.get("game_login"):
+        return redirect(url_for("status_page"))
     return render_template_string(LOGIN_HTML)
+
 
 @app.post("/login")
 def login():
-    password = os.environ.get("WEB_PANEL_PASSWORD", "")
-    supplied = request.form.get("password", "")
-    if not password:
-        flash("Chưa cấu hình WEB_PANEL_PASSWORD trong môi trường máy chủ.")
+    global BOT_THREAD
+    username = request.form.get("username", "").strip()
+    password = request.form.get("password", "")
+    if not username or not password:
+        return render_template_string(LOGIN_HTML, error="Vui lòng nhập tên đăng nhập và mật khẩu game."), 400
+    with LOCK:
+        if STATE["running"] or (BOT_THREAD and BOT_THREAD.is_alive()):
+            return render_template_string(LOGIN_HTML, error="AUTO BET đang chạy trên máy chủ."), 409
+    try:
+        add_log("Đang xác thực tài khoản game...")
+        client = engine.LiveClient(username, password)
+        client.login()
+        initial = client.balance()
+        if initial is None:
+            raise RuntimeError("Đăng nhập được nhưng không đọc được số dư tài khoản.")
+        tp = engine.parse_money(request.form.get("take_profit", ""))
+        sl = engine.parse_money(request.form.get("stop_loss", ""))
+        tp = int(initial * engine.DEFAULT_TP_PCT) if tp is None else tp
+        sl = int(initial * engine.DEFAULT_SL_PCT) if sl is None else sl
+        with LOCK:
+            STATE.update(logs=[], error="", bets=0, wins=0, losses=0,
+                         balance=initial, initial=initial, nickname=client.nickname)
+        session["game_login"] = True
+        BOT_THREAD = threading.Thread(target=run_bot, args=(client, initial, tp, sl), daemon=True)
+        BOT_THREAD.start()
+        return redirect(url_for("status_page"))
+    except Exception as exc:
+        return render_template_string(LOGIN_HTML,
+            error=f"Đăng nhập thất bại: {type(exc).__name__}: {exc}"), 401
+
+
+@app.get("/status")
+def status_page():
+    if not session.get("game_login"):
         return redirect(url_for("index"))
-    if secrets.compare_digest(supplied, password):
-        session["authenticated"] = True
-        return redirect(url_for("dashboard"))
-    flash("Mật khẩu quản trị không đúng.")
-    return redirect(url_for("index"))
+    return render_template_string(STATUS_HTML)
+
+
+@app.post("/stop")
+def stop():
+    if not session.get("game_login"):
+        return redirect(url_for("index"))
+    engine.STOP_EVENT.set()
+    add_log("Đã nhận yêu cầu dừng AUTO BET.")
+    return redirect(url_for("status_page"))
+
+
+@app.get("/api/status")
+def api_status():
+    if not session.get("game_login"):
+        return jsonify({"error": "unauthorized"}), 401
+    with LOCK:
+        return jsonify({**STATE, "logs": STATE["logs"][-100:]})
+
 
 @app.get("/logout")
 def logout():
+    if session.get("game_login") and STATE["running"]:
+        engine.STOP_EVENT.set()
     session.clear()
     return redirect(url_for("index"))
 
-@app.get("/dashboard")
-@require_login
-def dashboard():
-    return render_template_string(DASHBOARD_HTML,
-        min_bet=engine.MIN_BET, max_bet=engine.MAX_BET,
-        stake_pct=int(engine.STAKE_PCT*100), poll=engine.POLL_SEC,
-        delay=engine.BET_DELAY_SEC, paper_start=engine.PAPER_START)
-
-@app.post("/start")
-@require_login
-def start():
-    global BOT_THREAD
-    with LOCK:
-        if STATE["running"] or (BOT_THREAD and BOT_THREAD.is_alive()):
-            flash("Bot đang chạy.")
-            return redirect(url_for("dashboard"))
-    mode = request.form.get("mode", "paper")
-    if mode not in ("paper", "live"):
-        mode = "paper"
-    try:
-        def money(name):
-            raw = request.form.get(name, "").strip().replace(".", "").replace(",", "")
-            return None if raw == "" else max(0, int(raw))
-        cfg = {
-            "mode": mode,
-            "username": request.form.get("username", "").strip(),
-            "password": request.form.get("game_password", ""),
-            "tp": money("take_profit"),
-            "sl": money("stop_loss"),
-            "paper_start": max(1, int(request.form.get("paper_start", engine.PAPER_START)))
-        }
-        if mode == "live" and (not cfg["username"] or not cfg["password"]):
-            raise ValueError("Cần nhập tên đăng nhập và mật khẩu game.")
-        with LOCK:
-            STATE.update(logs=[], error="", bets=0, wins=0, losses=0, balance=None, initial=None)
-        BOT_THREAD = threading.Thread(target=run_bot, args=(cfg,), daemon=True)
-        BOT_THREAD.start()
-        flash("Đã gửi yêu cầu khởi chạy.")
-    except Exception as exc:
-        flash(str(exc))
-    return redirect(url_for("dashboard"))
-
-@app.post("/stop")
-@require_login
-def stop():
-    engine.STOP_EVENT.set()
-    add_log("Đã yêu cầu dừng bot; bot sẽ ngừng ở điểm an toàn tiếp theo.")
-    return redirect(url_for("dashboard"))
-
-@app.get("/api/status")
-@require_login
-def status():
-    with LOCK:
-        return jsonify({**STATE, "logs": STATE["logs"][-80:]})
 
 LOGIN_HTML = r"""
 <!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>LC79 Web</title><style>
-*{box-sizing:border-box}body{margin:0;background:#090d18;color:#eef2ff;font:16px Arial;display:grid;place-items:center;min-height:100vh}
-.card{width:min(420px,92vw);padding:30px;border:1px solid #26334f;border-radius:20px;background:#111a2b;box-shadow:0 20px 70px #0008}
-h1{margin:0 0 8px;color:#8bb7ff}p{color:#9eacc7}input,button{width:100%;padding:14px;border-radius:11px;border:1px solid #344563;background:#0b1322;color:white;margin-top:12px}
-button{background:#356df3;border:0;font-weight:bold;cursor:pointer}.msg{color:#ffb1b1}
-</style></head><body><form class="card" method="post" action="/login"><h1>LC79 WEB PANEL</h1><p>Đăng nhập trang quản trị bot</p>
-{% with messages=get_flashed_messages() %}{% for m in messages %}<div class="msg">{{m}}</div>{% endfor %}{% endwith %}
-<input type="password" name="password" placeholder="Mật khẩu quản trị" required><button>ĐĂNG NHẬP</button></form></body></html>
+<title>BOT TÀI XỈU v2 - Đăng nhập</title><style>
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#090d18;color:#eef2ff;font:16px Arial;padding:18px}
+.card{width:min(420px,100%);padding:28px;border:1px solid #293956;border-radius:18px;background:#111a2b;box-shadow:0 18px 60px #0008}
+h1{font-size:23px;margin:0 0 8px;color:#8bb7ff}p{color:#9eacc7;line-height:1.5}label{display:block;margin:15px 0 7px;color:#cbd5e8}
+input{width:100%;padding:14px;border:1px solid #344563;border-radius:10px;background:#0b1322;color:#fff;font-size:16px}
+button{width:100%;padding:14px;margin-top:20px;border:0;border-radius:10px;background:#356df3;color:white;font-weight:bold;font-size:15px}
+.err{padding:10px;margin:12px 0;background:#4b202b;color:#ffc1ca;border-radius:9px;overflow-wrap:anywhere}.hint{font-size:12px;color:#8292ad}
+</style></head><body><form class="card" method="post" action="/login"><h1>BOT TÀI XỈU v2</h1><p>Đăng nhập bằng tài khoản game như bản Python. Đăng nhập thành công sẽ tự động khởi chạy AUTO BET.</p>
+{% if error %}<div class="err">{{error}}</div>{% endif %}
+<label>Tên đăng nhập</label><input name="username" autocomplete="username" required>
+<label>Mật khẩu</label><input type="password" name="password" autocomplete="current-password" required>
+<label>Chốt lãi (VNĐ) <span class="hint">để trống = +20% vốn, nhập 0 = tắt</span></label><input name="take_profit" inputmode="numeric" placeholder="Mặc định +20% vốn">
+<label>Dừng lỗ (VNĐ) <span class="hint">để trống = -20% vốn, nhập 0 = tắt</span></label><input name="stop_loss" inputmode="numeric" placeholder="Mặc định -20% vốn">
+<button type="submit">ĐĂNG NHẬP &amp; CHẠY AUTO BET</button><p class="hint">Không có mật khẩu quản trị riêng, không cần WEB_PANEL_PASSWORD.</p></form></body></html>
 """
 
-DASHBOARD_HTML = r"""
+STATUS_HTML = r"""
 <!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>LC79 Web Control</title><style>
-*{box-sizing:border-box}body{margin:0;background:#080d18;color:#eaf0ff;font:14px Arial;padding:18px}
-.wrap{max-width:1100px;margin:auto}.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
-h1{font-size:24px;color:#8bb7ff;margin:8px 0}.muted{color:#91a0bc}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:13px;margin:16px 0}
-.card{background:#111a2b;border:1px solid #253451;border-radius:16px;padding:17px}.stat{font-size:23px;font-weight:bold;margin-top:8px}
-label{display:block;color:#aebbd2;margin:12px 0 6px}input,select{width:100%;padding:12px;border:1px solid #344563;border-radius:10px;background:#0a1323;color:#fff}
-button,.btn{display:inline-block;border:0;border-radius:10px;padding:12px 16px;background:#356df3;color:white;font-weight:bold;text-decoration:none;cursor:pointer}
-.stop{background:#d94c65}.start{width:100%;margin-top:16px}.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-#logs{height:310px;overflow:auto;white-space:pre-wrap;background:#070b13;border-radius:10px;padding:12px;color:#a9c4ff;font:12px monospace}
-.note{line-height:1.5;color:#aebbd2}.danger{color:#ff9ba8}.badge{padding:6px 10px;border-radius:30px;background:#243656}
-@media(max-width:520px){.row{grid-template-columns:1fr}body{padding:10px}}
-</style></head><body><div class="wrap">
-<div class="top"><div><h1>LC79 WEB CONTROL</h1><div class="muted">Bảng điều khiển bot Tài Xỉu v2</div></div><a class="btn" href="/logout">Đăng xuất</a></div>
-{% with messages=get_flashed_messages() %}{% for m in messages %}<p>{{m}}</p>{% endfor %}{% endwith %}
-<div class="grid">
-<div class="card"><div class="muted">Trạng thái</div><div class="stat" id="running">Đang tải...</div></div>
-<div class="card"><div class="muted">Số dư</div><div class="stat" id="balance">-</div></div>
-<div class="card"><div class="muted">Lệnh / Thắng / Thua</div><div class="stat" id="record">0 / 0 / 0</div></div>
-<div class="card"><div class="muted">Chế độ</div><div class="stat" id="mode">-</div></div>
-</div>
-<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(300px,1fr))">
-<section class="card"><h3>Cấu hình khởi chạy</h3>
-<form method="post" action="/start">
-<label>Chế độ</label><select name="mode" id="modeSelect" onchange="toggleLive()"><option value="paper">Chạy thử - vốn ảo (khuyên dùng)</option><option value="live">Đánh thật - tài khoản game</option></select>
-<div id="liveFields" style="display:none"><label>Tên đăng nhập game</label><input name="username" autocomplete="off"><label>Mật khẩu game</label><input type="password" name="game_password" autocomplete="new-password"></div>
-<div id="paperFields"><label>Vốn ảo ban đầu (VNĐ)</label><input name="paper_start" type="number" min="1" value="{{paper_start}}"></div>
-<div class="row"><div><label>Chốt lãi (VNĐ, 0=tắt)</label><input name="take_profit" inputmode="numeric" placeholder="Mặc định +20% vốn"></div>
-<div><label>Dừng lỗ (VNĐ, 0=tắt)</label><input name="stop_loss" inputmode="numeric" placeholder="Mặc định -20% vốn"></div></div>
-<button class="start">▶ KHỞI CHẠY BOT</button></form>
-<form method="post" action="/stop"><button class="stop start">■ DỪNG BOT</button></form>
-<p class="note">Cược: {{stake_pct}}% vốn hiện tại, giới hạn {{min_bet}}–{{max_bet}} VNĐ; không gấp thếp. Quét mỗi {{poll}} giây, đợi {{delay}} giây sau khi phát hiện phiên mới. Tối đa 150 lệnh/lần chạy.</p>
-<p class="note danger">Kết quả Tài Xỉu là ngẫu nhiên. Mẫu hình lịch sử không bảo đảm lợi thế hay lợi nhuận. Hãy chạy thử trước; chế độ đánh thật có rủi ro mất tiền.</p>
-</section>
-<section class="card"><h3>Nhật ký hoạt động</h3><div id="logs">Đang kết nối...</div></section>
-</div></div>
-<script>
-function toggleLive(){let live=document.getElementById('modeSelect').value==='live';document.getElementById('liveFields').style.display=live?'block':'none';document.getElementById('paperFields').style.display=live?'none':'block'}
-function fmt(v){return v==null?'-':Number(v).toLocaleString('vi-VN')+' đ'}
-async function refresh(){try{let r=await fetch('/api/status');let s=await r.json();
-document.getElementById('running').textContent=s.running?'● ĐANG CHẠY':'○ ĐÃ DỪNG';
-document.getElementById('balance').textContent=fmt(s.balance);
-document.getElementById('record').textContent=`${s.bets} / ${s.wins} / ${s.losses}`;
-document.getElementById('mode').textContent=s.mode==='live'?'ĐÁNH THẬT':'CHẠY THỬ';
-document.getElementById('logs').textContent=(s.logs||[]).join('\\n')+(s.error?'\\nLỖI: '+s.error:'');
-document.getElementById('logs').scrollTop=document.getElementById('logs').scrollHeight;
-}catch(e){}}toggleLive();refresh();setInterval(refresh,2000);
-</script></body></html>
+<title>BOT TÀI XỈU v2 - AUTO BET</title><style>
+*{box-sizing:border-box}body{margin:0;background:#090d18;color:#eef2ff;font:14px Arial;padding:16px}.wrap{max-width:850px;margin:auto}
+.card{background:#111a2b;border:1px solid #293956;border-radius:15px;padding:17px;margin:12px 0}h2{color:#8bb7ff;margin:4px 0 12px}
+.stat{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}.box{background:#0b1322;border-radius:10px;padding:13px}.v{font-size:20px;font-weight:bold;margin-top:7px;overflow-wrap:anywhere}
+#logs{height:55vh;min-height:260px;overflow:auto;white-space:pre-wrap;background:#070b13;border-radius:10px;padding:12px;color:#b7d0ff;font:12px/1.6 monospace}
+button,a{display:inline-block;padding:12px 16px;border:0;border-radius:9px;background:#d94c65;color:#fff;text-decoration:none;font-weight:bold;cursor:pointer}.muted{color:#91a0bc}
+</style></head><body><div class="wrap"><section class="card"><h2>BOT TÀI XỈU v2 — AUTO BET</h2><div class="muted" id="nick">Đang kết nối...</div>
+<div class="stat" style="margin-top:14px"><div class="box">Trạng thái<div class="v" id="run">Đang khởi động...</div></div><div class="box">Số dư<div class="v" id="bal">-</div></div><div class="box">Số lệnh<div class="v" id="bets">0</div></div><div class="box">Thắng / Thua<div class="v" id="wl">0 / 0</div></div></div>
+<form method="post" action="/stop" onsubmit="return confirm('Dừng AUTO BET?')" style="margin-top:14px"><button>DỪNG AUTO BET</button> <a href="/logout" style="background:#344563">Đăng xuất</a></form></section>
+<section class="card"><h2>Nhật ký AUTO BET</h2><div id="logs">Đang tải nhật ký...</div></section></div>
+<script>function money(v){return v==null?'-':Number(v).toLocaleString('vi-VN')+' đ'}async function refresh(){try{let r=await fetch('/api/status');if(!r.ok)return;let s=await r.json();document.getElementById('nick').textContent=s.nickname||'';document.getElementById('run').textContent=s.running?'● ĐANG CHẠY':'○ ĐÃ DỪNG';document.getElementById('bal').textContent=money(s.balance);document.getElementById('bets').textContent=s.bets||0;document.getElementById('wl').textContent=(s.wins||0)+' / '+(s.losses||0);let l=(s.logs||[]).join('\n');if(s.error)l+='\nLỖI: '+s.error;let e=document.getElementById('logs');e.textContent=l;e.scrollTop=e.scrollHeight}catch(e){}}refresh();setInterval(refresh,2000);</script>
+</body></html>
 """
 
 if __name__ == "__main__":
-    host = os.environ.get("HOST", "0.0.0.0")
+    host = "0.0.0.0"
     port = int(os.environ.get("PORT", "5000"))
     app.run(host=host, port=port, threaded=True)
