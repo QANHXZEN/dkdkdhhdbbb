@@ -67,8 +67,9 @@ HEADERS_WS = {
 }
 VERIFY_SSL_WS = False   # giữ như bản cũ; đặt True nếu máy bạn kết nối WS bình thường
 DEBUG_WS      = False
-STOP_EVENT = threading.Event()
-LOG_CALLBACK = print   # True = in toàn bộ gói tin server trả về sau khi đặt cược
+STOP_EVENT = threading.Event()  # fallback cho CLI
+LOG_CALLBACK = print
+LOG_LOCAL = threading.local()   # True = in toàn bộ gói tin server trả về sau khi đặt cược
 
 # --- Nhịp đánh ---
 POLL_SEC        = 2     # quét lịch sử phiên mỗi 2 giây
@@ -106,7 +107,8 @@ def decode_token_payload(token):
 
 
 def log(msg):
-    LOG_CALLBACK(f"[{time.strftime('%H:%M:%S')}] {msg}")
+    callback = getattr(LOG_LOCAL, "callback", LOG_CALLBACK)
+    callback(f"[{time.strftime('%H:%M:%S')}] {msg}")
 
 
 def parse_money(text):
@@ -326,8 +328,9 @@ class PaperClient(LiveClient):
 # BOT
 # ==========================================
 class Bot:
-    def __init__(self, client, initial, take_profit, stop_loss):
+    def __init__(self, client, initial, take_profit, stop_loss, stop_event=None):
         self.c = client
+        self.stop_event = stop_event or STOP_EVENT
         self.initial = self.balance = initial
         self.take_profit, self.stop_loss = take_profit, stop_loss
         self.last_id = None     # phiên mới nhất đã thấy
@@ -385,8 +388,8 @@ class Bot:
     # ---------- vòng lặp chính ----------
     def run(self):
         log("Đang chờ dữ liệu phiên...")
-        while not STOP_EVENT.is_set():
-            if STOP_EVENT.wait(POLL_SEC):
+        while not self.stop_event.is_set():
+            if self.stop_event.wait(POLL_SEC):
                 break
             sessions = self.finished()
             if not sessions:
@@ -435,7 +438,7 @@ class Bot:
             left = BET_DELAY_SEC - (time.time() - t_new)
             if left <= 0:
                 break
-            if STOP_EVENT.wait(min(POLL_SEC, left)):
+            if self.stop_event.wait(min(POLL_SEC, left)):
                 return
             s = self.finished()
             if s and newest_id(s) > self.last_id:
@@ -570,72 +573,80 @@ app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")
 
-STATE = {"running": False, "nickname": "", "balance": None, "initial": None,
-         "bets": 0, "wins": 0, "losses": 0, "error": "", "logs": []}
-LOCK = threading.RLock()
-BOT_THREAD = None
-BOT_INSTANCE = None
+# Mỗi người dùng có một Job riêng: bot, stop_event, số dư và nhật ký riêng.
+JOBS = {}
+JOBS_LOCK = threading.RLock()
 
+class UserJob:
+    def __init__(self, username):
+        self.id = secrets.token_urlsafe(24)
+        self.username = username
+        self.state = {"running": False, "nickname": "", "balance": None, "initial": None,
+                      "bets": 0, "wins": 0, "losses": 0, "error": "", "logs": []}
+        self.lock = threading.RLock()
+        self.stop_event = threading.Event()
+        self.thread = None
+        self.bot = None
 
-def add_log(message):
-    with LOCK:
-        STATE["logs"].append(str(message))
-        STATE["logs"] = STATE["logs"][-250:]
+    def log(self, message):
+        with self.lock:
+            self.state["logs"].append(str(message))
+            self.state["logs"] = self.state["logs"][-250:]
 
+def current_job():
+    jid = session.get("job_id")
+    if not jid:
+        return None
+    with JOBS_LOCK:
+        return JOBS.get(jid)
 
-def run_bot(client, initial, take_profit, stop_loss):
-    global BOT_INSTANCE
+def run_user_bot(job, client, initial, take_profit, stop_loss):
     try:
-        engine.STOP_EVENT.clear()
-        engine.LOG_CALLBACK = add_log
-        bot = engine.Bot(client, initial, take_profit, stop_loss)
-        BOT_INSTANCE = bot
-        with LOCK:
-            STATE.update(running=True, nickname=client.nickname, balance=initial,
-                         initial=initial, error="", bets=0, wins=0, losses=0)
-        add_log(f"Đăng nhập thành công: {client.nickname}")
-        add_log(f"Số dư ban đầu: {initial:,} VNĐ")
-        add_log(f"Chốt lãi: {'+' + format(take_profit, ',') if take_profit else 'TẮT'} | "
+        engine.LOG_LOCAL.callback = job.log
+        bot = engine.Bot(client, initial, take_profit, stop_loss, stop_event=job.stop_event)
+        job.bot = bot
+        with job.lock:
+            job.state.update(running=True, nickname=client.nickname, balance=initial,
+                             initial=initial, error="", bets=0, wins=0, losses=0)
+        job.log(f"Đăng nhập thành công: {client.nickname}")
+        job.log(f"Số dư ban đầu: {initial:,} VNĐ")
+        job.log(f"Chốt lãi: {'+' + format(take_profit, ',') if take_profit else 'TẮT'} | "
                 f"Dừng lỗ: {'-' + format(stop_loss, ',') if stop_loss else 'TẮT'}")
-        add_log(f"Cược phẳng {engine.STAKE_PCT:.0%} vốn ({engine.MIN_BET:,}-{engine.MAX_BET:,}), không gấp thếp.")
-        add_log("AUTO BET đã khởi chạy. Đang chờ phiên mới...")
+        job.log(f"Cược phẳng {engine.STAKE_PCT:.0%} vốn ({engine.MIN_BET:,}-{engine.MAX_BET:,}), không gấp thếp.")
+        job.log("AUTO BET đã khởi chạy. Đang chờ phiên mới...")
         bot.run()
         bot.summary()
-        with LOCK:
-            STATE.update(balance=bot.balance, bets=bot.n_bets, wins=bot.n_wins, losses=bot.n_losses)
+        with job.lock:
+            job.state.update(balance=bot.balance, bets=bot.n_bets, wins=bot.n_wins, losses=bot.n_losses)
     except Exception as exc:
-        with LOCK:
-            STATE["error"] = f"{type(exc).__name__}: {exc}"
-        add_log(f"LỖI: {type(exc).__name__}: {exc}")
+        with job.lock:
+            job.state["error"] = f"{type(exc).__name__}: {exc}"
+        job.log(f"LỖI: {type(exc).__name__}: {exc}")
     finally:
-        with LOCK:
-            STATE["running"] = False
-            if BOT_INSTANCE:
-                STATE.update(balance=BOT_INSTANCE.balance, bets=BOT_INSTANCE.n_bets,
-                             wins=BOT_INSTANCE.n_wins, losses=BOT_INSTANCE.n_losses)
-        engine.STOP_EVENT.set()
-        add_log("Bot đã dừng.")
-
+        with job.lock:
+            job.state["running"] = False
+            if job.bot:
+                job.state.update(balance=job.bot.balance, bets=job.bot.n_bets,
+                                 wins=job.bot.n_wins, losses=job.bot.n_losses)
+        job.log("Bot đã dừng.")
+        try:
+            del engine.LOG_LOCAL.callback
+        except Exception:
+            pass
 
 @app.get("/")
 def index():
-    if session.get("game_login"):
+    if current_job():
         return redirect(url_for("status_page"))
     return render_template_string(LOGIN_HTML)
 
-
 @app.post("/login")
 def login():
-    global BOT_THREAD
     username = request.form.get("username", "").strip()
     password = request.form.get("password", "")
     if not username or not password:
         return render_template_string(LOGIN_HTML, error="Vui lòng nhập tên đăng nhập và mật khẩu game."), 400
-    with LOCK:
-        if STATE["running"] or (BOT_THREAD and BOT_THREAD.is_alive()):
-            return render_template_string(LOGIN_HTML, error="AUTO BET đang chạy trên máy chủ."), 409
     try:
-        add_log("Đang xác thực tài khoản game...")
         client = engine.LiveClient(username, password)
         client.login()
         initial = client.balance()
@@ -645,49 +656,48 @@ def login():
         sl = engine.parse_money(request.form.get("stop_loss", ""))
         tp = int(initial * engine.DEFAULT_TP_PCT) if tp is None else tp
         sl = int(initial * engine.DEFAULT_SL_PCT) if sl is None else sl
-        with LOCK:
-            STATE.update(logs=[], error="", bets=0, wins=0, losses=0,
+        job = UserJob(username)
+        job.state.update(logs=[], error="", bets=0, wins=0, losses=0,
                          balance=initial, initial=initial, nickname=client.nickname)
-        session["game_login"] = True
-        BOT_THREAD = threading.Thread(target=run_bot, args=(client, initial, tp, sl), daemon=True)
-        BOT_THREAD.start()
+        with JOBS_LOCK:
+            JOBS[job.id] = job
+        session.clear()
+        session["job_id"] = job.id
+        job.thread = threading.Thread(target=run_user_bot, args=(job, client, initial, tp, sl), daemon=True)
+        job.thread.start()
         return redirect(url_for("status_page"))
     except Exception as exc:
         return render_template_string(LOGIN_HTML,
             error=f"Đăng nhập thất bại: {type(exc).__name__}: {exc}"), 401
 
-
 @app.get("/status")
 def status_page():
-    if not session.get("game_login"):
+    if not current_job():
         return redirect(url_for("index"))
     return render_template_string(STATUS_HTML)
 
-
 @app.post("/stop")
 def stop():
-    if not session.get("game_login"):
+    job = current_job()
+    if not job:
         return redirect(url_for("index"))
-    engine.STOP_EVENT.set()
-    add_log("Đã nhận yêu cầu dừng AUTO BET.")
+    job.stop_event.set()
+    job.log("Đã nhận yêu cầu dừng AUTO BET của tài khoản này.")
     return redirect(url_for("status_page"))
-
 
 @app.get("/api/status")
 def api_status():
-    if not session.get("game_login"):
+    job = current_job()
+    if not job:
         return jsonify({"error": "unauthorized"}), 401
-    with LOCK:
-        return jsonify({**STATE, "logs": STATE["logs"][-100:]})
-
+    with job.lock:
+        return jsonify({**job.state, "logs": job.state["logs"][-100:]})
 
 @app.get("/logout")
 def logout():
-    if session.get("game_login") and STATE["running"]:
-        engine.STOP_EVENT.set()
+    # Đăng xuất khỏi giao diện không làm dừng bot; người dùng có thể quay lại bằng cookie.
     session.clear()
     return redirect(url_for("index"))
-
 
 LOGIN_HTML = r"""
 <!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
