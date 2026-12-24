@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-A13TOOLS v11 — A13 CORE UNIFIED ENGINE + INLINE UI + MULTI-STRATEGY + 1K..1B
+A13TOOLS v12 — A13 CORE UNIFIED ENGINE v2 + BACKTEST 100 PHIÊN + INLINE UI + MULTI-STRATEGY
 Chạy:  python3 bot.py            (long-poll Telegram + worker auto + web log)
        python3 bot.py test       (chỉ test thuật toán với sessions API)
+       python3 bot.py backtest   (backtest 100 phiên gần nhất)
 """
 
 import base64, hashlib, json, os, random, socket, ssl, struct, sys, threading, time
@@ -60,6 +61,8 @@ DEFAULT_CFG = {
     "win_streak": 0,
     "bet_streak": 0,
     "stuck_pred": None,
+    "backtest_mode": "auto",       # auto | always | off
+    "backtest_window": 100,        # số phiên backtest
 }
 
 STRATEGY_LABELS = {
@@ -145,6 +148,7 @@ def key_update(key, fn):
         cfg["profit_stop"] = max(0, min(MAX_TARGET, int(cfg.get("profit_stop") or 0)))
         cfg["loss_stop"] = max(0, min(MAX_TARGET, int(cfg.get("loss_stop") or 0)))
         cfg["min_confidence"] = max(0, min(100, int(cfg.get("min_confidence") or 45)))
+        cfg["backtest_window"] = max(20, min(200, int(cfg.get("backtest_window") or 100)))
         d["config"] = cfg
         key_save(key, d)
         return d
@@ -238,7 +242,7 @@ def fetch_sessions():
         return None
 
 # ══════════════════════════════════════════════════════════════════
-# ═════════════════ A13 CORE — UNIFIED ALGORITHM ═════════════════
+# ═════════════ A13 CORE v2 — UNIFIED ALGORITHM + BACKTEST ═══════
 # ══════════════════════════════════════════════════════════════════
 MAPR = {"Tài": "TAI", "T": "TAI", "Xỉu": "XIU", "X": "XIU",
         "tai": "TAI", "xiu": "XIU", "TAI": "TAI", "XIU": "XIU",
@@ -322,68 +326,11 @@ def _a13_axes(sessions, latest_id, offset=22):
     out["ok"] = True
     return out
 
-def _a13_confidence(axes, history=None):
-    """Điểm tin cậy 0-100"""
-    conf = 50
-    R = axes["R"]
-    ln = axes["streak"]
-    ar = abs(R)
-    if ar >= 10:
-        conf += 25
-    elif ar >= 6:
-        conf += 18
-    elif ar >= 3:
-        conf += 10
-    elif ar == 0:
-        conf -= 15
-
-    if ln >= 5:
-        conf += 20
-    elif ln >= 3:
-        conf += 14
-    elif ln >= 2:
-        conf += 8
-
-    if history:
-        recent = history[:12]
-        if recent:
-            wins = sum(1 for h in recent if h.get("win"))
-            wr = wins / len(recent)
-            if wr >= 0.65:
-                conf += 12
-            elif wr >= 0.55:
-                conf += 6
-            elif wr <= 0.35:
-                conf -= 12
-            elif wr <= 0.45:
-                conf -= 6
-    return max(0, min(100, conf))
-
-def a13_compute(sessions, latest_id, cfg=None, history=None):
-    """A13 CORE — thuật toán hợp nhất"""
-    cfg = cfg or {}
-    offset = GAME["b_offset"]
-    out = {
-        "ok": False, "skip": True, "prediction": None,
-        "confidence": 0, "formula": "", "reason": "",
-        "current": latest_id + 1, "prev": latest_id,
-        "s22": latest_id - offset,
-        "A": 0, "B": 0, "K": 0, "R": 0,
-        "streak": 0, "streak_side": None,
-        "bet_triggered": False, "bet_result": None,
-    }
-
-    axes = _a13_axes(sessions, latest_id, offset)
-    out.update({k: axes[k] for k in ("A", "B", "K", "R", "streak", "streak_side")})
-    out["formula"] = f"B({axes['B']}) vs A({axes['A']}) → K={axes['K']} → R={axes['R']}"
-    if not axes["ok"]:
-        out["reason"] = axes["reason"]
-        return out
-
+def _a13_base_prediction(axes):
+    """Trả về (prediction, skip, parts) từ axes cơ bản"""
     prev_side = axes["prev_side"]
     side, ln = axes["streak_side"], axes["streak"]
     K, R = axes["K"], axes["R"]
-
     pred = None
     skip = False
     parts = []
@@ -406,6 +353,204 @@ def a13_compute(sessions, latest_id, cfg=None, history=None):
 
     if not skip and pred and ln >= 2 and side:
         if pred != side:
+            np_ = "TAI" if K % 2 == 0 else "XIU"
+            parts.append(f"BẺ BỆT (bệt {side}×{ln}): K={K}→{np_}")
+            pred = np_
+        else:
+            parts.append(f"đang bệt {side}×{ln}, tín hiệu thuận")
+
+    return pred, skip, parts
+
+# ══════════════════════════════════════════════════════════════════
+# ═════════════ BACKTEST 100 PHIÊN ════════════════════════════════
+# ══════════════════════════════════════════════════════════════════
+def a13_backtest(sessions, window=100):
+    """
+    Backtest thuật toán trên N phiên gần nhất.
+    Trả về dict: {total, win, loss, skip, win_rate, profit_units, details}
+    Mỗi phiên i (từ cũ → mới), dùng dữ liệu tới i-1 để dự đoán kết quả i.
+    """
+    # Lọc các phiên đã có kết quả, sắp xếp id tăng dần
+    valid = []
+    for r in sessions:
+        sid = int(r.get("id", 0))
+        res = map_result(r.get("resultTruyenThong"))
+        if res in ("TAI", "XIU") and sid > 0:
+            valid.append((sid, r, res))
+    valid.sort(key=lambda x: x[0])
+    if len(valid) < 30:
+        return {"ok": False, "reason": "Không đủ dữ liệu (cần ≥30 phiên)"}
+
+    # Lấy window phiên cuối
+    valid = valid[-window:] if len(valid) > window else valid
+    # Cần ít nhất offset+1 phiên trước để tính axes
+    offset = GAME["b_offset"]
+    if len(valid) <= offset + 2:
+        return {"ok": False, "reason": "Không đủ phiên để backtest (cần > offset)"}
+
+    total = 0
+    win = 0
+    loss = 0
+    skip = 0
+    profit_units = 0.0
+    details = []
+
+    # Duyệt từ phiên thứ offset+1 trở đi (đủ dữ liệu quá khứ)
+    for idx in range(offset + 1, len(valid)):
+        target_sid, target_row, target_res = valid[idx]
+        # Tập sessions quá khứ: các phiên có id < target_sid
+        past = [r for (sid, r, _) in valid[:idx]]
+        # Tìm latest_id trong quá khứ (phiên gần nhất trước target)
+        past_ids = [int(r.get("id", 0)) for r in past if map_result(r.get("resultTruyenThong")) is not None]
+        if not past_ids:
+            continue
+        latest_id = max(past_ids)
+        axes = _a13_axes(past, latest_id, offset)
+        if not axes["ok"]:
+            skip += 1
+            continue
+        pred, skip_flag, _ = _a13_base_prediction(axes)
+        if skip_flag or pred is None:
+            skip += 1
+            continue
+        total += 1
+        if pred == target_res:
+            win += 1
+            profit_units += 0.98  # giả sử ăn 0.98 đơn vị
+        else:
+            loss += 1
+            profit_units -= 1.0
+        if len(details) < 10:
+            details.append({"sid": target_sid, "pred": pred, "res": target_res, "win": pred == target_res})
+
+    if total == 0:
+        return {"ok": False, "reason": "Không có tín hiệu nào trong backtest"}
+
+    wr = win / total
+    return {
+        "ok": True,
+        "total": total,
+        "win": win,
+        "loss": loss,
+        "skip": skip,
+        "win_rate": wr,
+        "profit_units": profit_units,
+        "details": details,
+    }
+
+def a13_confidence(axes, history=None, backtest=None):
+    """Điểm tin cậy 0-100, kết hợp backtest nếu có"""
+    conf = 50
+    R = axes["R"]
+    ln = axes["streak"]
+    ar = abs(R)
+    if ar >= 10:
+        conf += 20
+    elif ar >= 6:
+        conf += 14
+    elif ar >= 3:
+        conf += 8
+    elif ar == 0:
+        conf -= 12
+
+    if ln >= 5:
+        conf += 16
+    elif ln >= 3:
+        conf += 10
+    elif ln >= 2:
+        conf += 6
+
+    if history:
+        recent = history[:12]
+        if recent:
+            wins = sum(1 for h in recent if h.get("win"))
+            wr = wins / len(recent)
+            if wr >= 0.65:
+                conf += 10
+            elif wr >= 0.55:
+                conf += 5
+            elif wr <= 0.35:
+                conf -= 10
+            elif wr <= 0.45:
+                conf -= 5
+
+    if backtest and backtest.get("ok"):
+        wr = backtest.get("win_rate", 0.5)
+        if wr >= 0.65:
+            conf += 15
+        elif wr >= 0.55:
+            conf += 8
+        elif wr <= 0.35:
+            conf -= 15
+        elif wr <= 0.45:
+            conf -= 8
+
+    return max(0, min(100, conf))
+
+def a13_compute(sessions, latest_id, cfg=None, history=None, use_backtest=None):
+    """
+    A13 CORE v2 — thuật toán hợp nhất + backtest tự động khi cầu không rõ.
+    """
+    cfg = cfg or {}
+    offset = GAME["b_offset"]
+    out = {
+        "ok": False, "skip": True, "prediction": None,
+        "confidence": 0, "formula": "", "reason": "",
+        "current": latest_id + 1, "prev": latest_id,
+        "s22": latest_id - offset,
+        "A": 0, "B": 0, "K": 0, "R": 0,
+        "streak": 0, "streak_side": None,
+        "bet_triggered": False, "bet_result": None,
+        "backtest": None,
+    }
+
+    axes = _a13_axes(sessions, latest_id, offset)
+    out.update({k: axes[k] for k in ("A", "B", "K", "R", "streak", "streak_side")})
+    out["formula"] = f"B({axes['B']}) vs A({axes['A']}) → K={axes['K']} → R={axes['R']}"
+    if not axes["ok"]:
+        out["reason"] = axes["reason"]
+        return out
+
+    pred, skip, parts = _a13_base_prediction(axes)
+    R = axes["R"]
+    prev_side = axes["prev_side"]
+    side, ln = axes["streak_side"], axes["streak"]
+    K = axes["K"]
+
+    # ═══════ BACKTEST khi cầu không rõ ═══════
+    bt_mode = cfg.get("backtest_mode", "auto")
+    need_bt = False
+    if bt_mode == "always":
+        need_bt = True
+    elif bt_mode == "auto":
+        # Cầu không rõ: R trong khoảng không chắc chắn, hoặc R=4, hoặc confidence thấp
+        if R == 4 or (0 <= R < 3) or (R < 0 and abs(R) < 3):
+            need_bt = True
+        # Hoặc khi chưa có tín hiệu rõ
+        if skip:
+            need_bt = True
+
+    if need_bt:
+        bt = a13_backtest(sessions, int(cfg.get("backtest_window") or 100))
+        out["backtest"] = bt
+        if bt.get("ok"):
+            bt_wr = bt["win_rate"]
+            bt_total = bt["total"]
+            parts.append(f"BT{bt_total}p: WR={bt_wr*100:.1f}% (W{bt['win']}/L{bt['loss']})")
+            # Nếu backtest cho thấy win rate thấp → bỏ tay
+            if bt_wr < 0.45 and bt_total >= 20:
+                skip = True
+                pred = None
+                parts.append(f"BT WR thấp ({bt_wr*100:.1f}%) → BỎ TAY")
+            # Nếu backtest rất tốt và có tín hiệu → tăng confidence
+            elif bt_wr >= 0.60 and not skip:
+                parts.append(f"BT tốt → tăng độ tin cậy")
+        else:
+            parts.append(f"BT fail: {bt.get('reason','?')}")
+
+    # ═══════ BẺ BỆT (streak breaking) ═══════
+    if not skip and pred and ln >= 2 and side:
+        if pred != side:
             out["bet_triggered"] = True
             np_ = "TAI" if K % 2 == 0 else "XIU"
             out["bet_result"] = np_
@@ -414,7 +559,8 @@ def a13_compute(sessions, latest_id, cfg=None, history=None):
         else:
             parts.append(f"đang bệt {side}×{ln}, tín hiệu thuận")
 
-    conf = _a13_confidence(axes, history)
+    # ═══════ Confidence ═══════
+    conf = a13_confidence(axes, history, out.get("backtest"))
     out["confidence"] = conf
 
     min_conf = int(cfg.get("min_confidence") or 45)
@@ -965,7 +1111,10 @@ def kb_home(s):
             {"text": "🧠 Cấu hình AI", "callback_data": "ui:menu_ai"},
         ],
         [
+            {"text": "📊 Backtest 100 phiên", "callback_data": "ui:backtest"},
             {"text": "🔄 Làm mới", "callback_data": "ui:home"},
+        ],
+        [
             {"text": "👋 Logout", "callback_data": "ui:logout"},
         ],
     ]
@@ -1024,6 +1173,8 @@ def kb_risk(cfg):
 
 def kb_ai(cfg):
     mc = int(cfg.get("min_confidence") or 45)
+    btm = cfg.get("backtest_mode") or "auto"
+    btw = int(cfg.get("backtest_window") or 100)
     return [
         [
             {"text": ("✅ " if mc == 30 else "") + "30% (Liều)", "callback_data": "ui:set_conf:30"},
@@ -1034,6 +1185,12 @@ def kb_ai(cfg):
             {"text": ("✅ " if mc == 75 else "") + "75% (Rất chắc)", "callback_data": "ui:set_conf:75"},
         ],
         [{"text": "✍️ Nhập ngưỡng tùy chỉnh (0-100)", "callback_data": "ui:ask_conf"}],
+        [
+            {"text": ("✅ " if btm == "auto" else "") + "BT Auto", "callback_data": "ui:set_btm:auto"},
+            {"text": ("✅ " if btm == "always" else "") + "BT Always", "callback_data": "ui:set_btm:always"},
+            {"text": ("✅ " if btm == "off" else "") + "BT Off", "callback_data": "ui:set_btm:off"},
+        ],
+        [{"text": f"📊 Cửa sổ backtest: {btw} phiên", "callback_data": "ui:ask_btw"}],
         [{"text": "« Menu", "callback_data": "ui:home"}],
     ]
 
@@ -1047,14 +1204,15 @@ def fmt_home(s):
     loss_stop = int(cfg.get("loss_stop") or 0)
     pct = f" ({prof*100//target}%)" if target > 0 else ""
     lines = [
-        f"🤖 <b>A13TOOLS</b> — <b>{s.get('nickname', '?')}</b>",
+        f"🤖 <b>A13TOOLS v12</b> — <b>{s.get('nickname', '?')}</b>",
         f"💰 Số dư: <b>{int(s.get('balance') or 0):,}đ</b>",
         f"📊 Thắng/Thua: <b>{w}</b> / <b>{l}</b> | Lãi: <b>{prof:+,}đ</b>{pct}",
         f"⚙️ Auto: <b>{'🟢 ON' if auto_on else '🔴 OFF'}</b>",
         f"🎲 Cược gốc: <b>{int(cfg.get('base_bet') or 0):,}đ</b> | Trần: <b>{fmt_short(cfg.get('max_bet') or MAX_BET)}</b>",
         f"🎯 Mục tiêu: <b>{f'+{target:,}đ' if target else 'Không'}</b> | Cắt lỗ: <b>{f'-{loss_stop:,}đ' if loss_stop else 'Không'}</b>",
-        f"📈 Vốn: <b>{STRATEGY_LABELS.get(cfg.get('strategy'), 'martingale')}</b> | 🧠 A13 CORE (Conf≥{cfg.get('min_confidence', 45)}%)",
+        f"📈 Vốn: <b>{STRATEGY_LABELS.get(cfg.get('strategy'), 'martingale')}</b> | 🧠 A13 CORE v2 (Conf≥{cfg.get('min_confidence', 45)}%)",
         f"🔥 Lose: {cfg.get('lose_streak', 0)} | Win: {cfg.get('win_streak', 0)} | Bet streak: {cfg.get('bet_streak', 0)}",
+        f"📊 Backtest: <b>{cfg.get('backtest_mode', 'auto')}</b> | Cửa sổ: <b>{cfg.get('backtest_window', 100)}</b>",
     ]
     if s.get("pending_pred"):
         lines.append(f"⏳ Đang chờ #{s.get('pending_session')}: <b>{s.get('pending_pred')}</b> ({int(s.get('pending_bet_amount') or 0):,}đ)")
@@ -1199,10 +1357,14 @@ def handle_callback(cb):
     # ═══════ A13 CORE UI ═══════
     if data == "ui:menu_ai":
         tg_answer_cb(cb["id"])
+        cfg = s.get("config", {})
         tg_edit(chat_id, msg_id,
-                f"🧠 <b>Cấu hình A13 CORE</b>\nNgưỡng tin cậy tối thiểu: <b>{int(s.get('config',{}).get('min_confidence',45))}%</b>\n"
-                f"<i>Confidence thấp hơn ngưỡng → tự động BỎ TAY để tránh thua.</i>",
-                kb_ai(s.get("config", {})))
+                f"🧠 <b>Cấu hình A13 CORE v2</b>\n"
+                f"Ngưỡng tin cậy tối thiểu: <b>{int(cfg.get('min_confidence',45))}%</b>\n"
+                f"Chế độ backtest: <b>{cfg.get('backtest_mode','auto')}</b>\n"
+                f"Cửa sổ backtest: <b>{int(cfg.get('backtest_window',100))}</b> phiên\n"
+                f"<i>Khi cầu không rõ, hệ thống tự chạy backtest để quyết định.</i>",
+                kb_ai(cfg))
         return
     if data == "ui:ask_conf":
         set_awaiting(uid, "conf")
@@ -1214,6 +1376,18 @@ def handle_callback(cb):
         key_update(k, lambda d: {**d, "config": {**d.get("config", {}), "min_confidence": v}})
         tg_answer_cb(cb["id"], f"Ngưỡng conf: {v}%")
         render_ui(chat_id, uid, msg_id, f"✅ Ngưỡng tin cậy: <b>{v}%</b>")
+        return
+    if data.startswith("ui:set_btm:"):
+        mode = data.split(":")[2]
+        if mode in ("auto", "always", "off"):
+            key_update(k, lambda d: {**d, "config": {**d.get("config", {}), "backtest_mode": mode}})
+        tg_answer_cb(cb["id"], f"Backtest mode: {mode}")
+        render_ui(chat_id, uid, msg_id, f"✅ Chế độ backtest: <b>{mode}</b>")
+        return
+    if data == "ui:ask_btw":
+        set_awaiting(uid, "btw")
+        tg_answer_cb(cb["id"])
+        tg_edit(chat_id, msg_id, "✍️ <b>Nhập cửa sổ backtest (20-200 phiên)</b>\nVD: <code>100</code>", [[{"text": "« Quay lại", "callback_data": "ui:menu_ai"}]])
         return
 
     if data == "ui:menu_a13":
@@ -1229,11 +1403,19 @@ def handle_callback(cb):
                 latest = int(row["id"])
                 break
         res = a13_compute(sessions, latest, s.get("config", {}), s.get("history"))
+        bt_txt = ""
+        if res.get("backtest"):
+            bt = res["backtest"]
+            if bt.get("ok"):
+                bt_txt = (f"\n📊 <b>Backtest {bt['total']} phiên:</b> WR={bt['win_rate']*100:.1f}% "
+                          f"(W{bt['win']}/L{bt['loss']}/S{bt['skip']})")
+            else:
+                bt_txt = f"\n📊 Backtest: {bt.get('reason','?')}"
         if res["skip"] or res["prediction"] is None:
             txt = (f"🧠 <b>A13 CORE — Phiên #{latest+1}</b>\n"
                    f"⏭ <b>BỎ TAY</b>\n"
                    f"A={res['A']} B={res['B']} K={res['K']} R={res['R']} | bệt {res['streak_side']}×{res['streak']}\n"
-                   f"<i>{res['reason']}</i>")
+                   f"<i>{res['reason']}</i>{bt_txt}")
         else:
             pred = "TÀI 🟢" if res["prediction"] == "TAI" else "XỈU 🔴"
             amt = a13_size(s.get("config", {}), int(s.get("balance") or 0),
@@ -1244,8 +1426,37 @@ def handle_callback(cb):
                    f"🎯 <b>{pred}</b> | Confidence: <b>{res['confidence']}%</b>\n"
                    f"A={res['A']} B={res['B']} K={res['K']} R={res['R']} | bệt {res['streak_side']}×{res['streak']}\n"
                    f"Gợi ý cược: <b>{amt:,}đ</b>\n"
-                   f"<i>{res['reason']}</i>")
+                   f"<i>{res['reason']}</i>{bt_txt}")
         tg_edit(chat_id, msg_id, txt, [[{"text": "🔄 Soi lại", "callback_data": "ui:menu_a13"}, {"text": "« Menu", "callback_data": "ui:home"}]])
+        return
+
+    if data == "ui:backtest":
+        tg_answer_cb(cb["id"])
+        data_api = fetch_sessions()
+        if not data_api or not data_api.get("list"):
+            render_ui(chat_id, uid, msg_id, "⚠️ Không lấy được dữ liệu phiên.")
+            return
+        sessions = data_api["list"]
+        bt = a13_backtest(sessions, int(s.get("config", {}).get("backtest_window", 100)))
+        if not bt.get("ok"):
+            tg_edit(chat_id, msg_id, f"📊 <b>Backtest thất bại</b>\n<i>{bt.get('reason','?')}</i>",
+                    [[{"text": "« Menu", "callback_data": "ui:home"}]])
+            return
+        wr = bt["win_rate"] * 100
+        profit = bt["profit_units"]
+        lines = [
+            f"📊 <b>BACKTEST {bt['total']} PHIÊN GẦN NHẤT</b>",
+            f"🏆 Thắng: <b>{bt['win']}</b> | ❌ Thua: <b>{bt['loss']}</b> | ⏭ Bỏ: <b>{bt['skip']}</b>",
+            f"📈 Tỷ lệ thắng: <b>{wr:.1f}%</b>",
+            f"💰 Lãi giả lập: <b>{profit:+.1f} đơn vị</b>",
+            "",
+            "📋 <b>10 phiên gần nhất:</b>",
+        ]
+        for d in bt["details"]:
+            icon = "✅" if d["win"] else "❌"
+            lines.append(f"{icon} #{d['sid']}: {d['pred']} → {d['res']}")
+        tg_edit(chat_id, msg_id, "\n".join(lines),
+                [[{"text": "🔄 Backtest lại", "callback_data": "ui:backtest"}, {"text": "« Menu", "callback_data": "ui:home"}]])
         return
 
     if data.startswith("ui:auto:"):
@@ -1334,7 +1545,7 @@ def handle_update(upd):
         render_ui(chat_id, uid, notice=f"✅ Đăng nhập <b>{res['nickname']}</b> thành công!")
         return
 
-    if awaiting in ("base", "target", "loss", "conf"):
+    if awaiting in ("base", "target", "loss", "conf", "btw"):
         set_awaiting(uid, None)
         k = resolve_key(uid)
         if awaiting == "conf":
@@ -1346,6 +1557,16 @@ def handle_update(upd):
             v = max(0, min(100, v))
             key_update(k, lambda d: {**d, "config": {**d.get("config", {}), "min_confidence": v}})
             render_ui(chat_id, uid, notice=f"✅ Ngưỡng tin cậy: <b>{v}%</b>")
+            return
+        if awaiting == "btw":
+            try:
+                v = int(float(text))
+            except Exception:
+                render_ui(chat_id, uid, notice="⚠️ Giá trị không hợp lệ.")
+                return
+            v = max(20, min(200, v))
+            key_update(k, lambda d: {**d, "config": {**d.get("config", {}), "backtest_window": v}})
+            render_ui(chat_id, uid, notice=f"✅ Cửa sổ backtest: <b>{v}</b> phiên")
             return
         val = parse_money_vn(text)
         if not k or val is None:
@@ -1409,13 +1630,31 @@ def test_engine():
     sessions = data["list"]
     latest = max((int(r["id"]) for r in sessions if map_result(r.get("resultTruyenThong")) is not None), default=0)
     res = a13_compute(sessions, latest, DEFAULT_CFG)
+    print("═" * 60)
+    print("A13 CORE v2 — Live prediction")
+    print("═" * 60)
     print(json.dumps(res, ensure_ascii=False, indent=1))
+    print("\n" + "═" * 60)
+    print("BACKTEST 100 phiên")
+    print("═" * 60)
+    bt = a13_backtest(sessions, 100)
+    print(json.dumps(bt, ensure_ascii=False, indent=1))
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] == "test":
-        test_engine()
-        return
-    print("🤖 A13TOOLS v11 — A13 CORE UNIFIED ENGINE started")
+    if len(sys.argv) > 1:
+        if sys.argv[1] == "test":
+            test_engine()
+            return
+        if sys.argv[1] == "backtest":
+            data = fetch_sessions()
+            if not data:
+                print("❌ sessions API fail")
+                return
+            w = int(sys.argv[2]) if len(sys.argv) > 2 else 100
+            bt = a13_backtest(data["list"], w)
+            print(json.dumps(bt, ensure_ascii=False, indent=1))
+            return
+    print("🤖 A13TOOLS v12 — A13 CORE v2 + Backtest started")
     web_port = int(os.environ.get("A13_WEB_PORT", os.environ.get("DENIUS_WEB_PORT", "8080")))
     threading.Thread(target=web_main, args=(web_port,), daemon=True).start()
     offset = 0
