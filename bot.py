@@ -352,12 +352,9 @@ def _a13_base_prediction(axes):
         parts.append(f"R={R}<0 → |R|={abs(R)} {'chẵn' if abs(R) % 2 == 0 else 'lẻ'}→{pred}")
 
     if not skip and pred and ln >= 2 and side:
-        if pred != side:
-            np_ = "TAI" if K % 2 == 0 else "XIU"
-            parts.append(f"BẺ BỆT (bệt {side}×{ln}): K={K}→{np_}")
-            pred = np_
-        else:
-            parts.append(f"đang bệt {side}×{ln}, tín hiệu thuận")
+        # THUẬN MODE: bệt luôn theo tay, KHÔNG bẻ
+        pred = side
+        parts.append(f"THUẬN BỆT (bệt {side}×{ln}): theo tay bệt")
 
     return pred, skip, parts
 
@@ -548,16 +545,12 @@ def a13_compute(sessions, latest_id, cfg=None, history=None, use_backtest=None):
         else:
             parts.append(f"BT fail: {bt.get('reason','?')}")
 
-    # ═══════ BẺ BỆT (streak breaking) ═══════
+    # ═══════ THUẬN BỆT (theo tay bệt, KHÔNG bẻ) ═══════
     if not skip and pred and ln >= 2 and side:
-        if pred != side:
-            out["bet_triggered"] = True
-            np_ = "TAI" if K % 2 == 0 else "XIU"
-            out["bet_result"] = np_
-            parts.append(f"BẺ BỆT (bệt {side}×{ln}): K={K}→{np_}")
-            pred = np_
-        else:
-            parts.append(f"đang bệt {side}×{ln}, tín hiệu thuận")
+        out["bet_triggered"] = True
+        out["bet_result"] = side
+        pred = side
+        parts.append(f"THUẬN BỆT (bệt {side}×{ln}): theo tay bệt, conf+)")
 
     # ═══════ Confidence ═══════
     conf = a13_confidence(axes, history, out.get("backtest"))
