@@ -43,6 +43,54 @@ DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".data")
 os.makedirs(DATA_DIR, exist_ok=True)
 MAX_HISTORY = 500
 
+
+# ═══════ GAME 2 (LC79) — thêm V17 ═══════
+GAME1 = dict(GAME)  # giữ lại game 1
+GAME2 = {
+    "login_url":    "https://apifo88daigia.tele68.com/api?c=3&un={USER}&pw={PASS_MD5}&cp=R&cl=R&pf=web&at=",
+    "lobby_url":    "https://wlb.tele68.com/v1/lobby/auth/login",
+    "account_url":  "https://athirdparty.tele68.com/v1/via/account",
+    "sessions_api": "https://wtx.tele68.com/v1/tx/sessions",
+    "ws_host":      "wtx.tele68.com",
+    "ws_path":      "/tx",
+    "b_offset":     22,
+}
+ACTIVE_GAME = {1: GAME1, 2: GAME2}
+
+def active_game(s=None, cfg=None):
+    """Trả về dict GAME tương ứng game đang chọn (cfg['game'] = 1 hoặc 2)."""
+    try:
+        g = int((cfg if cfg is not None else (s or {}).get("config", {})).get("game") or 1)
+    except Exception:
+        g = 1
+    return ACTIVE_GAME.get(g, GAME1)
+
+# ═══════ THUẬT TOÁN LC79 (game 2) ═══════
+def lc79_predict(results):
+    """
+    results: list 'TAI'/'XIU' cũ -> mới. Trả (bên, tên_cầu) hoặc (None, "").
+    Cầu bệt: 3 phiên liền -> theo; bệt dài 5+ -> bẻ ngược.
+    1-1: đảo; 2-1: theo đa số; không rõ -> theo tay cuối.
+    """
+    if len(results) < 10:
+        return None, ""
+    last = results[-1]
+    opp = "XIU" if last == "TAI" else "TAI"
+    if len(set(results[-3:])) == 1:
+        if len(set(results[-5:])) == 1:
+            return opp, "bệt dài (bẻ)"
+        return last, "bệt (theo)"
+    r = results[-4:]
+    if r[0] == r[2] and r[1] == r[3] and r[0] != r[1]:
+        return opp, "cầu 1-1"
+    if r[0] == r[1] != r[2] and r[2] == r[3] and r[1] != r[2]:
+        return r[3], "cầu 2-2"
+    if r[1] == r[2] and r[0] != r[1] and r[3] != r[1] and r[0] == r[3]:
+        return r[3], "cầu 1-1 (muộn)"
+    if r[0] == r[1] == r[2] and r[3] != r[2]:
+        return r[3], "2-1 (theo đuôi)"
+    return last, "theo tay"
+
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
 SESSION.verify = False
@@ -236,7 +284,7 @@ def game_login(user, pw):
 
 def fetch_sessions():
     try:
-        j = SESSION.get(GAME["sessions_api"], timeout=6).json()
+        j = SESSION.get(active_game()["sessions_api"], timeout=6).json()
         return j if isinstance(j, dict) and j.get("list") else None
     except Exception:
         return None
@@ -381,7 +429,7 @@ def a13_backtest(sessions, window=100):
     # Lấy window phiên cuối
     valid = valid[-window:] if len(valid) > window else valid
     # Cần ít nhất offset+1 phiên trước để tính axes
-    offset = GAME["b_offset"]
+    offset = active_game(cfg=cfg)["b_offset"]
     if len(valid) <= offset + 2:
         return {"ok": False, "reason": "Không đủ phiên để backtest (cần > offset)"}
 
@@ -489,7 +537,7 @@ def a13_compute(sessions, latest_id, cfg=None, history=None, use_backtest=None):
     A13 CORE v2 — thuật toán hợp nhất + backtest tự động khi cầu không rõ.
     """
     cfg = cfg or {}
-    offset = GAME["b_offset"]
+    offset = active_game(cfg=cfg)["b_offset"]
     out = {
         "ok": False, "skip": True, "prediction": None,
         "confidence": 0, "formula": "", "reason": "",
@@ -500,6 +548,24 @@ def a13_compute(sessions, latest_id, cfg=None, history=None, use_backtest=None):
         "bet_triggered": False, "bet_result": None,
         "backtest": None,
     }
+
+    # ═══════ LC79 ALGO (cfg algo=lc79 hoặc game=2) ═══════
+    if (cfg.get("algo") or ("lc79" if str(cfg.get("game")) == "2" else "a13")) == "lc79":
+        seq = []
+        for r in sorted(sessions, key=lambda x: int(x.get("id", 0))):
+            m = map_result(r.get("resultTruyenThong"))
+            if m:
+                seq.append(m)
+        side, name = lc79_predict(seq)
+        if side is None:
+            out["reason"] = f"LC79: {name or 'chưa đủ 10 phiên'} → bỏ tay"
+            return out
+        out["ok"] = True
+        out["skip"] = False
+        out["prediction"] = "Tài" if side == "TAI" else "Xỉu"
+        out["confidence"] = 60
+        out["reason"] = f"LC79 cầu: {name} → {out['prediction']}"
+        return out
 
     axes = _a13_axes(sessions, latest_id, offset)
     out.update({k: axes[k] for k in ("A", "B", "K", "R", "streak", "streak_side")})
@@ -722,7 +788,8 @@ def do_ws_bet(key, s, actions):
     ps = int(s.get("pending_session") or 0)
     amount = clamp_bet(s.get("pending_bet_amount") or 10_000)
 
-    ws = TinyWS(GAME["ws_host"], 443, GAME["ws_path"].rstrip("/") + "/?EIO=4&transport=websocket",
+    gm = active_game(s)
+    ws = TinyWS(gm["ws_host"], 443, gm["ws_path"].rstrip("/") + "/?EIO=4&transport=websocket",
                 ["Authorization: Bearer " + s["token"]])
     if not ws.connect():
         key_log(key, "error", f"[A13-WS] ❌ Connect fail: {ws.error}")
@@ -1085,8 +1152,17 @@ def kb_login():
 
 def kb_home(s):
     cfg = s.get("config", {})
+    gsel = int(cfg.get("game") or 1)
+    algo_lbl = "LC79" if (int(cfg.get("game") or 1) == 2 or cfg.get("algo") == "lc79") else "A13"
+    game_rows = [[
+        {"text": f"🎮 Game 1 (MD5)", "callback_data": "ui:game:1"},
+        {"text": f"🎮 Game 2 (Hũ)", "callback_data": "ui:game:2"},
+    ], [
+        {"text": f"🧠 Thuật toán: {algo_lbl}", "callback_data": "ui:algo"},
+    ]]
+
     auto_on = bool(cfg.get("auto")) and not bool(cfg.get("paused"))
-    return [
+    return game_rows + [
         [
             {"text": "🟢 BẬT AUTO" if not auto_on else "🔴 TẮT AUTO", "callback_data": f"ui:auto:{'off' if auto_on else 'on'}"},
             {"text": "🧠 Soi cầu A13", "callback_data": "ui:menu_a13"},
@@ -1450,6 +1526,14 @@ def handle_callback(cb):
             lines.append(f"{icon} #{d['sid']}: {d['pred']} → {d['res']}")
         tg_edit(chat_id, msg_id, "\n".join(lines),
                 [[{"text": "🔄 Backtest lại", "callback_data": "ui:backtest"}, {"text": "« Menu", "callback_data": "ui:home"}]])
+        return
+
+    if data.startswith("ui:game:"):
+        g = int(data.split(":")[2])
+        key_update(k, lambda d: {**d, "config": {**d.get("config", {}), "game": g}})
+        algo_lbl = "LC79" if g == 2 else "A13 CORE"
+        tg_answer_cb(cb["id"], f"Đã chọn Game {g} — thuật toán {algo_lbl}")
+        render_ui(chat_id, uid, msg_id, f"🎮 Đã chuyển sang Game {g} ({algo_lbl}).")
         return
 
     if data.startswith("ui:auto:"):
