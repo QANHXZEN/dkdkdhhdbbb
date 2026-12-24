@@ -789,6 +789,7 @@ def do_ws_bet(key, s, actions):
     amount = clamp_bet(s.get("pending_bet_amount") or 10_000)
 
     gm = active_game(s)
+    NS = "/" + gm["ws_path"].strip("/")  # '/txmd5' (game 1) hoặc '/tx' (game 2)
     ws = TinyWS(gm["ws_host"], 443, gm["ws_path"].rstrip("/") + "/?EIO=4&transport=websocket",
                 ["Authorization: Bearer " + s["token"]])
     if not ws.connect():
@@ -807,7 +808,7 @@ def do_ws_bet(key, s, actions):
             for pkt in frames:
                 if pkt.startswith("0{"):
                     stage = "auth_sent"
-                    ws.send_raw("40/txmd5," + auth)
+                    ws.send_raw("40" + NS + "," + auth)
                     continue
                 if pkt == "2":
                     ws.send_raw("3")
@@ -819,7 +820,7 @@ def do_ws_bet(key, s, actions):
                 if not pkt.startswith("4"):
                     continue
                 sio = pkt[1:]
-                if sio.startswith("0/txmd5,"):
+                if sio.startswith("0" + NS + ","):
                     stage = "joined"
                     joined = True
                     continue
@@ -830,8 +831,8 @@ def do_ws_bet(key, s, actions):
                 if not sio.startswith("2"):
                     continue
                 body = sio[1:]
-                if body.startswith("/txmd5,"):
-                    body = body[len("/txmd5,"):]
+                if body.startswith(NS + ","):
+                    body = body[len(NS) + 1:]
                 try:
                     msg = json.loads(body)
                 except Exception:
@@ -848,7 +849,7 @@ def do_ws_bet(key, s, actions):
                             continue
                         saw_betting = True
                         stage = "bet_sent"
-                        ws.send_raw("42/txmd5," + json.dumps(["bet", {"type": side, "amount": amount}], ensure_ascii=False))
+                        ws.send_raw("42" + NS + "," + json.dumps(["bet", {"type": side, "amount": amount}], ensure_ascii=False))
                         done = True
                         key_log(key, "success", f"[A13-WS] 💰 Bet SENT #{ps} {side} {amount:,}")
                         actions.append({"type": "bet", "msg": f"💰 Bet #{ps} {side} {amount:,}đ"})
@@ -868,8 +869,8 @@ def do_ws_bet(key, s, actions):
                                 if not s2.startswith("2"):
                                     continue
                                 b2 = s2[1:]
-                                if b2.startswith("/txmd5,"):
-                                    b2 = b2[len("/txmd5,"):]
+                                if b2.startswith(NS + ","):
+                                    b2 = b2[len(NS) + 1:]
                                 try:
                                     m2 = json.loads(b2)
                                 except Exception:
@@ -1156,7 +1157,7 @@ def kb_home(s):
     algo_lbl = "LC79" if (int(cfg.get("game") or 1) == 2 or cfg.get("algo") == "lc79") else "A13"
     game_rows = [[
         {"text": f"🎮 Game 1 (MD5)", "callback_data": "ui:game:1"},
-        {"text": f"🎮 Game 2 (Hũ)", "callback_data": "ui:game:2"},
+        {"text": f"🎮 Game 2 (LC79)", "callback_data": "ui:game:2"},
     ], [
         {"text": f"🧠 Thuật toán: {algo_lbl}", "callback_data": "ui:algo"},
     ]]
