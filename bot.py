@@ -46,7 +46,7 @@ from telegram.ext import (
     ContextTypes,
 )
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8619108310:AAFGiq48HDjmRCq_V6lDa2yQD14gCXgmJFg").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 KEY_API_BASE = os.getenv(
     "KEY_API_BASE", "https://ptavqamod.x10.mx/admin.php"
 ).strip()
@@ -57,8 +57,8 @@ KEY_EXP = os.getenv("KEY_EXP", "3h").strip()
 DB_PATH = os.getenv("DB_PATH", "referral_bot.sqlite3")
 WEB_HOST = os.getenv("WEB_HOST", "0.0.0.0")
 WEB_PORT = int(os.getenv("PORT", os.getenv("WEB_PORT", "5000")))
-LOG_WEB_USER = os.getenv("LOG_WEB_USER", "ChaLaQanh").strip()
-LOG_WEB_PASSWORD = os.getenv("LOG_WEB_PASSWORD", "Vippro").strip()
+LOG_WEB_USER = os.getenv("LOG_WEB_USER", "admin").strip()
+LOG_WEB_PASSWORD = os.getenv("LOG_WEB_PASSWORD", "123").strip()
 ADMIN_ID = 8588555065
 
 CHANNEL = "@QanhModChannel"
@@ -662,7 +662,7 @@ def main():
     if not BOT_TOKEN:
         raise SystemExit("Thiếu BOT_TOKEN. Hãy đặt biến môi trường BOT_TOKEN.")
     if not KEY_API_PASSWORD:
-        raise SystemExit("Thiếu KEY_API_PASSWORD. Hãy đặt biến môi trường KEY_API_PASSWORD.")
+        log.warning("KEY_API_PASSWORD chua duoc cau hinh; bot van khoi dong nhung chuc nang doi KEY se chua hoat dong.")
 
     if not LOG_WEB_PASSWORD:
         raise SystemExit("Thiếu LOG_WEB_PASSWORD để bảo vệ trang log.")
