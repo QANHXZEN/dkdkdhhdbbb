@@ -56,9 +56,9 @@ KEY_DEVICE = os.getenv("KEY_DEVICE", "1").strip()
 KEY_EXP = os.getenv("KEY_EXP", "3h").strip()
 DB_PATH = os.getenv("DB_PATH", "referral_bot.sqlite3")
 WEB_HOST = os.getenv("WEB_HOST", "0.0.0.0")
-WEB_PORT = int(os.getenv("PORT", os.getenv("WEB_PORT", "5000")))
+WEB_PORT = int(os.environ.get("PORT") or os.getenv("WEB_PORT", "5000"))
 LOG_WEB_USER = os.getenv("LOG_WEB_USER", "admin").strip()
-LOG_WEB_PASSWORD = os.getenv("LOG_WEB_PASSWORD", "123").strip()
+LOG_WEB_PASSWORD = os.getenv("LOG_WEB_PASSWORD", "datmkmanh").strip()
 ADMIN_ID = 8588555065
 
 CHANNEL = "@QanhModChannel"
@@ -649,51 +649,80 @@ def log_bot_get_key():
     return render_template_string(LOG_HTML, rows=rows, limit=limit)
 
 
-def start_flask():
-    threading.Thread(
-        target=lambda: web_app.run(host=WEB_HOST, port=WEB_PORT,
-                                   debug=False, use_reloader=False, threaded=True),
-        daemon=True, name="flask-web",
-    ).start()
-    log.info("Flask web listening on %s:%s", WEB_HOST, WEB_PORT)
-
-
-def main():
-    if not BOT_TOKEN:
-        raise SystemExit("Thiếu BOT_TOKEN. Hãy đặt biến môi trường BOT_TOKEN.")
-    if not KEY_API_PASSWORD:
-        log.warning("KEY_API_PASSWORD chua duoc cau hinh; bot van khoi dong nhung chuc nang doi KEY se chua hoat dong.")
-
-    if not LOG_WEB_PASSWORD:
-        raise SystemExit("Thiếu LOG_WEB_PASSWORD để bảo vệ trang log.")
-    init_db()
-    start_flask()
-    app = (
+async def telegram_worker():
+    """Run Telegram polling on its own asyncio loop/thread."""
+    application = (
         Application.builder()
         .token(BOT_TOKEN)
         .post_init(post_init)
         .build()
     )
 
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("balance", balance))
-    app.add_handler(CommandHandler("myref", myref))
-    app.add_handler(CommandHandler("redeem", redeem))
-    app.add_handler(CommandHandler("admin", admin_command))
-    app.add_handler(CallbackQueryHandler(callbacks))
-    app.add_handler(
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("balance", balance))
+    application.add_handler(CommandHandler("myref", myref))
+    application.add_handler(CommandHandler("redeem", redeem))
+    application.add_handler(CommandHandler("admin", admin_command))
+    application.add_handler(CallbackQueryHandler(callbacks))
+    application.add_handler(
         ChatMemberHandler(chat_member_update, ChatMemberHandler.CHAT_MEMBER)
     )
 
-    # Explicitly request chat_member updates from Telegram.
-    app.run_polling(
-        allowed_updates=[
-            "message",
-            "callback_query",
-            "chat_member",
-        ],
+    await application.initialize()
+    await application.start()
+    if application.updater is None:
+        raise RuntimeError("Telegram updater is unavailable")
+
+    await application.updater.start_polling(
+        allowed_updates=["message", "callback_query", "chat_member"],
         drop_pending_updates=False,
     )
+    log.info("Telegram polling started successfully")
+
+    try:
+        await asyncio.Event().wait()
+    finally:
+        if application.updater.running:
+            await application.updater.stop()
+        if application.running:
+            await application.stop()
+        await application.shutdown()
+
+
+def start_telegram_thread():
+    def runner():
+        try:
+            asyncio.run(telegram_worker())
+        except Exception:
+            log.exception("Telegram worker stopped unexpectedly; Flask remains online")
+
+    threading.Thread(
+        target=runner, daemon=True, name="telegram-bot"
+    ).start()
+
+
+@web_app.get("/healthz")
+def health_check():
+    return Response("ok", status=200, mimetype="text/plain")
+
+
+def main():
+    init_db()
+
+    if not LOG_WEB_PASSWORD:
+        log.warning("LOG_WEB_PASSWORD is empty; /logbotgetkey will return 503")
+
+    if BOT_TOKEN:
+        start_telegram_thread()
+    else:
+        log.error("BOT_TOKEN is empty; web will run but Telegram bot is disabled")
+
+    # Render requires the web server to bind to 0.0.0.0 and its assigned PORT.
+    # Keep Flask in the main process so the Render proxy can reliably reach it.
+    host = "0.0.0.0"
+    port = int(os.environ.get("PORT", str(WEB_PORT)))
+    log.info("Flask web listening on %s:%s", host, port)
+    web_app.run(host=host, port=port, debug=False, use_reloader=False, threaded=True)
 
 
 if __name__ == "__main__":
