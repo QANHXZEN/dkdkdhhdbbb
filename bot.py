@@ -28,6 +28,9 @@ import logging
 import sqlite3
 import threading
 import hmac
+import secrets
+from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 from flask import Flask, request, Response, render_template_string
 from datetime import datetime, timezone
 
@@ -65,6 +68,10 @@ CHANNEL = "@QanhModChannel"
 GROUP = "@ZencheatsChat"
 REQUIRED_POINTS = 5
 HTTP_TIMEOUT = 20
+AZLINK_API_URL = "https://azlink.io/api"
+AZLINK_API_KEY = os.getenv("AZLINK_API_KEY", "xseo_q5lzrIipiwQmEXHgaLWoMs4mYPBpgYArndtSZijht").strip()
+DAILY_REWARD_POINTS = 1
+LOCAL_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -124,6 +131,19 @@ def init_db():
             CREATE TABLE IF NOT EXISTS redeem_locks (
                 user_id INTEGER PRIMARY KEY,
                 started_at TEXT NOT NULL
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS daily_link_rewards (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                day TEXT NOT NULL,
+                token TEXT NOT NULL UNIQUE,
+                short_url TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL,
+                completed_at TEXT,
+                UNIQUE(user_id, day)
             )
         """)
 
@@ -265,6 +285,7 @@ def make_join_keyboard():
 
 def main_keyboard():
     return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔑 Vượt link nhận 1 KEY", callback_data="daily_link")],
         [InlineKeyboardButton("🎁 Đổi 5 điểm lấy KEY", callback_data="redeem")],
         [InlineKeyboardButton("⭐ Điểm của tôi", callback_data="balance"),
          InlineKeyboardButton("🔗 Link giới thiệu", callback_data="myref")],
@@ -315,13 +336,213 @@ def referral_link(bot_username, user_id):
     return f"https://t.me/{bot_username}?start=ref_{user_id}"
 
 
+def local_day():
+    return datetime.now(LOCAL_TZ).date().isoformat()
+
+
+def azlink_shorten(destination_url):
+    if not AZLINK_API_KEY:
+        raise RuntimeError("Chưa cấu hình AZLINK_API_KEY trên Render")
+    response = requests.get(
+        AZLINK_API_URL,
+        params={"api": AZLINK_API_KEY, "url": destination_url},
+        timeout=HTTP_TIMEOUT,
+        headers={"User-Agent": "ReferralKeyBot/1.0"},
+    )
+    response.raise_for_status()
+    data = response.json()
+    if data.get("status") != "success":
+        raise RuntimeError(str(data.get("message") or data.get("error") or "AzLink từ chối tạo link")[:180])
+    short_url = data.get("shortenedUrl", "")
+    parsed = urlparse(short_url)
+    if parsed.scheme != "https" or parsed.netloc.lower() != "azlink.io":
+        raise RuntimeError("AzLink trả về shortenedUrl không hợp lệ")
+    return short_url
+
+
+def get_or_create_daily_link(user_id, bot_username):
+    """Create a two-hop AzLink chain, but expose only one URL to the user."""
+    day = local_day()
+    with connect_db() as con:
+        row = con.execute(
+            "SELECT * FROM daily_link_rewards WHERE user_id=? AND day=?",
+            (user_id, day),
+        ).fetchone()
+        if row:
+            return row["short_url"], row["status"]
+
+        token = secrets.token_urlsafe(18)
+        con.execute(
+            "INSERT INTO daily_link_rewards(user_id,day,token,status,created_at) VALUES (?,?,?,'creating',?)",
+            (user_id, day, token, now_text()),
+        )
+
+    # Telegram start payload accepts letters, digits, '_' and '-'; '=' is not valid.
+    deep_link = f"https://t.me/{bot_username}?start=reddem_{token}"
+    # The first short URL redirects to the second; the second opens the bot.
+    try:
+        second_hop = azlink_shorten(deep_link)
+        first_hop = azlink_shorten(second_hop)
+        with connect_db() as con:
+            con.execute(
+                "UPDATE daily_link_rewards SET short_url=?,status='pending' WHERE user_id=? AND day=? AND token=?",
+                (first_hop, user_id, day, token),
+            )
+        return first_hop, "pending"
+    except Exception:
+        # Allow retry if the shortener fails; never leave a broken daily token behind.
+        with connect_db() as con:
+            con.execute(
+                "DELETE FROM daily_link_rewards WHERE user_id=? AND day=? AND token=? AND status='creating'",
+                (user_id, day, token),
+            )
+        raise
+
+
+async def daily_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not await joined_both(context, user.id):
+        await update.effective_message.reply_text(
+            "Bạn cần tham gia đủ hai nhóm trước khi vượt link nhận KEY.",
+            reply_markup=make_join_keyboard(),
+        )
+        return
+    me = await context.bot.get_me()
+    try:
+        short_url, status = await asyncio.to_thread(get_or_create_daily_link, user.id, me.username)
+        if status == "done":
+            await update.effective_message.reply_text(
+                "✅ Hôm nay bạn đã nhận KEY từ link rồi. Mỗi ngày chỉ nhận 1 KEY.",
+                reply_markup=main_keyboard(),
+            )
+            return
+        if not short_url:
+            raise RuntimeError("Link hôm nay chưa tạo xong, hãy thử lại sau")
+        await update.effective_message.reply_text(
+            "🔑 LINK VƯỢT NHẬN 1 KEY\n\n"
+            "Mở link bên dưới và hoàn tất đủ 2 lượt vượt. Sau đó hệ thống tự quay về bot để tạo và gửi 1 KEY cho bạn.\n\n"
+            f"{short_url}\n\n"
+            "⚠️ Mỗi tài khoản Telegram chỉ nhận 1 lần/ngày.",
+            disable_web_page_preview=True,
+            reply_markup=main_keyboard(),
+        )
+    except Exception as exc:
+        log.exception("Could not create daily AzLink")
+        await update.effective_message.reply_text(f"❌ Không tạo được link: {str(exc)[:180]}")
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     upsert_user(user)
 
-    # Ghi nhận người được mời ngay lần đầu mở link; chỉ cộng điểm sau khi
-    # họ xác minh đã tham gia đủ cả hai nhóm.
+    # Daily reward deep-link: /start reddem_<single-use-token>.
     if context.args:
+        reward_match = re.fullmatch(r"reddem_([A-Za-z0-9_-]{12,80})", context.args[0])
+        if reward_match:
+            token = reward_match.group(1)
+            if not await joined_both(context, user.id):
+                await update.effective_message.reply_text(
+                    "Bạn cần tham gia đủ hai nhóm để nhận KEY.",
+                    reply_markup=make_join_keyboard(),
+                )
+                return
+            with connect_db() as con:
+                row = con.execute(
+                    "SELECT id,user_id,day,status FROM daily_link_rewards WHERE token=?",
+                    (token,),
+                ).fetchone()
+                today = local_day()
+                if not row or int(row["user_id"]) != user.id or row["day"] != today:
+                    reward_result, reward_id = "invalid", None
+                elif row["status"] == "done":
+                    reward_result, reward_id = "used", row["id"]
+                elif row["status"] == "creating":
+                    reward_result, reward_id = "not_ready", row["id"]
+                elif row["status"] == "processing":
+                    reward_result, reward_id = "processing", row["id"]
+                else:
+                    # Claim atomically: repeated /start requests cannot mint two keys.
+                    cur = con.execute(
+                        "UPDATE daily_link_rewards SET status='processing' "
+                        "WHERE id=? AND status='pending'", (row["id"],),
+                    )
+                    reward_result = "claimed" if cur.rowcount == 1 else "processing"
+                    reward_id = row["id"]
+
+            if reward_result == "claimed":
+                try:
+                    key = await asyncio.to_thread(call_key_api)
+                    with connect_db() as con:
+                        con.execute(
+                            "UPDATE daily_link_rewards SET status='done',completed_at=? "
+                            "WHERE id=? AND status='processing'",
+                            (now_text(), reward_id),
+                        )
+                        con.execute(
+                            "INSERT INTO key_logs(user_id,masked_key,created_at) VALUES (?,?,?)",
+                            (user.id, key[:4] + "xxxxx", now_text()),
+                        )
+                        con.execute(
+                            "INSERT INTO bot_logs(event,user_id,detail,created_at) VALUES (?,?,?,?)",
+                            ("DAILY_LINK_KEY", user.id, f"masked_key={key[:4]}xxxxx; day={today}", now_text()),
+                        )
+                    await context.bot.send_message(
+                        chat_id=user.id,
+                        text=(
+                            "🎉 VƯỢT LINK THÀNH CÔNG — TẶNG 1 KEY!\n\n"
+                            f"🔑 KEY của bạn:\n<code>{key}</code>\n\n"
+                            "⚠️ Không chia sẻ KEY cho người khác."
+                        ),
+                        parse_mode="HTML",
+                    )
+                    try:
+                        await context.bot.send_message(
+                            chat_id=CHANNEL,
+                            text=("🎉 VƯỢT LINK NHẬN KEY THÀNH CÔNG\n"
+                                  f"User: {mask_user(user)}"),
+                        )
+                    except Exception as exc:
+                        log.warning("Could not post daily-link key notice: %s", exc)
+                    await update.effective_message.reply_text(
+                        "✅ Đã gửi KEY vào tin nhắn riêng. Mỗi ngày bạn nhận tối đa 1 KEY.",
+                        reply_markup=main_keyboard(),
+                    )
+                except Exception as exc:
+                    with connect_db() as con:
+                        con.execute(
+                            "UPDATE daily_link_rewards SET status='pending' "
+                            "WHERE id=? AND status='processing'", (reward_id,),
+                        )
+                    log.exception("Daily-link key generation failed")
+                    await update.effective_message.reply_text(
+                        f"❌ Chưa tạo được KEY. Bạn có thể thử lại bằng link cũ. Lỗi: {str(exc)[:180]}",
+                        reply_markup=main_keyboard(),
+                    )
+                return
+            if reward_result == "used":
+                await update.effective_message.reply_text(
+                    "⚠️ Hôm nay bạn đã nhận KEY rồi. Mỗi ngày chỉ nhận 1 KEY.",
+                    reply_markup=main_keyboard(),
+                )
+                return
+            if reward_result == "processing":
+                await update.effective_message.reply_text(
+                    "⏳ Yêu cầu nhận KEY đang được xử lý, vui lòng đợi.",
+                    reply_markup=main_keyboard(),
+                )
+                return
+            if reward_result == "not_ready":
+                await update.effective_message.reply_text(
+                    "⏳ Link chưa tạo xong. Hãy quay lại bot và bấm nhận link sau ít phút.",
+                    reply_markup=main_keyboard(),
+                )
+                return
+            await update.effective_message.reply_text(
+                "❌ Link không hợp lệ, đã hết hạn hoặc không thuộc tài khoản này.",
+                reply_markup=main_keyboard(),
+            )
+            return
+
         match = re.fullmatch(r"ref_(\d+)", context.args[0])
         if match:
             referrer_id = int(match.group(1))
@@ -567,6 +788,9 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif query.data == "redeem":
         if await require_membership(update, context):
             await redeem_for_user(user, context, query.message)
+    elif query.data == "daily_link":
+        if await require_membership(update, context):
+            await daily_link(update, context)
 
 
 async def chat_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
