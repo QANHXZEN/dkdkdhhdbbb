@@ -46,7 +46,7 @@ from telegram.ext import (
     ContextTypes,
 )
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8619108310:AAFGiq48HDjmRCq_V6lDa2yQD14gCXgmJFg").strip()
 KEY_API_BASE = os.getenv(
     "KEY_API_BASE", "https://ptavqamod.x10.mx/admin.php"
 ).strip()
