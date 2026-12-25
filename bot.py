@@ -258,7 +258,7 @@ def apply_referral_membership(invitee_id, active):
 def make_join_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📢 Tham gia kênh", url="https://t.me/QanhModChannel")],
-        [InlineKeyboardButton("👥 Tham gia nhóm", url="https://t.me/ZencheatChat")],
+        [InlineKeyboardButton("👥 Tham gia nhóm", url="https://t.me/ZencheatsChat")],
         [InlineKeyboardButton("✅ XÁC MINH NGAY", callback_data="verify_join")],
     ])
 
@@ -579,7 +579,7 @@ async def chat_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
 
     chat_username = (cmu.chat.username or "").lower()
-    if chat_username not in ("qanhmodchannel", "zencheatchat"):
+    if chat_username not in ("qanhmodchannel", "zencheatschat"):
         return
 
     target_id = cmu.new_chat_member.user.id
