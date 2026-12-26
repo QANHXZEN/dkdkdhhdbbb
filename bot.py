@@ -283,7 +283,8 @@ def link4m_shorten(destination_url):
     host = (parsed.netloc or "").lower()
     if parsed.scheme not in ("http", "https") or not host or not (
         host == "link4m.com"
-        or host == "link4m.co"
+        or host == "link4m.net"
+        or host == "link4m.org"
         or host.endswith(".link4m.com")
         or host.endswith(".link4m.co")
     ):
