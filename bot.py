@@ -55,6 +55,7 @@ HTTP_TIMEOUT = 20
 LINK4M_API_URL = os.getenv("LINK4M_API_URL", "https://link4m.co/api-shorten/v2").strip()
 LINK4M_API_KEY = os.getenv("LINK4M_API_KEY", "65c47d157fbdff4d79625e57").strip()
 LINK4M_ALLOWED_DOMAINS = ("link4m.net", "link4m.com", "link4m.co", "link4m.org")
+LINK4M_HOPS = max(1, min(2, int(os.getenv("LINK4M_HOPS", "1"))))
 DAILY_LINK_LIMIT = 3
 LOCAL_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
@@ -273,7 +274,13 @@ def link4m_shorten(destination_url):
         LINK4M_API_URL,
         params={"api": LINK4M_API_KEY, "url": destination_url},
         timeout=HTTP_TIMEOUT,
-        headers={"User-Agent": "ReferralKeyBot/1.0"},
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/json, text/plain, */*",
+        },
     )
     response.raise_for_status()
     data = response.json()
@@ -291,7 +298,7 @@ def link4m_shorten(destination_url):
 
 
 def get_or_create_daily_link(user_id, bot_username):
-    """Create a two-hop Link4M chain for the next daily slot (up to DAILY_LINK_LIMIT)."""
+    """Create a Link4M link chain (default 1 hop to avoid Link4M 403 on nested links)."""
     day = local_day()
     with connect_db() as con:
         done_count = con.execute(
@@ -335,18 +342,19 @@ def get_or_create_daily_link(user_id, bot_username):
 
     deep_link = f"https://t.me/{bot_username}?start=reddem_{token}"
     try:
-        second_hop = link4m_shorten(deep_link)
-        first_hop = link4m_shorten(second_hop)
+        current_url = deep_link
+        for _ in range(LINK4M_HOPS):
+            current_url = link4m_shorten(current_url)
         with connect_db() as con:
             con.execute(
                 """
                 UPDATE daily_link_rewards SET short_url=?,status='pending'
                 WHERE user_id=? AND day=? AND token=?
                 """,
-                (first_hop, user_id, day, token),
+                (current_url, user_id, day, token),
             )
         remaining = max(0, DAILY_LINK_LIMIT - int(done_count))
-        return first_hop, "pending", remaining
+        return current_url, "pending", remaining
     except Exception:
         with connect_db() as con:
             con.execute(
@@ -383,7 +391,7 @@ async def daily_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
         done_count = DAILY_LINK_LIMIT - remaining
         await update.effective_message.reply_text(
             f"🔑 LINK VƯỢT NHẬN KEY (Lượt {done_count + 1}/{DAILY_LINK_LIMIT})\n\n"
-            "Mở link bên dưới và hoàn tất đủ 2 lượt vượt. Sau đó hệ thống tự quay về bot để tạo và gửi 1 KEY cho bạn.\n\n"
+            "Mở link bên dưới và hoàn tất vượt link. Sau đó hệ thống tự quay về bot để tạo và gửi 1 KEY cho bạn.\n\n"
             f"{short_url}\n\n"
             f"⚠️ Mỗi tài khoản Telegram được tối đa {DAILY_LINK_LIMIT} lần/ngày.",
             disable_web_page_preview=True,
