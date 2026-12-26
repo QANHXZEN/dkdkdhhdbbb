@@ -1,25 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-REFERRAL KEY BOT — Python 3.10+
+KEY BOT — Python 3.10+
 Install:
-    pip install "python-telegram-bot[job-queue]==21.10" requests
-
-Set environment variables before running:
-    BOT_TOKEN=YOUR_NEW_TELEGRAM_BOT_TOKEN
-    KEY_API_BASE=https://ptavqamod.x10.mx/admin.php
-    KEY_API_USER=Qanhno1DzTools
-    KEY_API_PASSWORD=YOUR_NEW_ADMIN_PASSWORD
-    KEY_DEVICE=1
-    KEY_EXP=3h
-    DB_PATH=referral_bot.sqlite3
-    LINK4M_API_KEY=65c47d157fbdff4d79625e57
-
-Run:
-    python bot.py
-
-The bot must be administrator in @QanhModChannel and @ZencheatChat.
-Do not reuse the Telegram token/admin password previously pasted in chat.
+    pip install "python-telegram-bot[job-queue]==21.10" requests flask
 """
 
 import os
@@ -67,18 +51,17 @@ ADMIN_ID = 8588555065
 
 CHANNEL = "@QanhModChannel"
 GROUP = "@ZencheatsChat"
-REQUIRED_POINTS = 5
 HTTP_TIMEOUT = 20
 LINK4M_API_URL = os.getenv("LINK4M_API_URL", "https://link4m.co/api-shorten/v2").strip()
 LINK4M_API_KEY = os.getenv("LINK4M_API_KEY", "65c47d157fbdff4d79625e57").strip()
-DAILY_REWARD_POINTS = 1
+DAILY_LINK_LIMIT = 3
 LOCAL_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
 )
-log = logging.getLogger("referral-key-bot")
+log = logging.getLogger("key-bot")
 
 
 def now_text():
@@ -91,6 +74,44 @@ def connect_db():
     return con
 
 
+def _migrate_daily_link_rewards(con):
+    table = con.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='daily_link_rewards'"
+    ).fetchone()
+    if not table or not table["sql"]:
+        return
+    cols = {
+        r["name"]
+        for r in con.execute("PRAGMA table_info(daily_link_rewards)").fetchall()
+    }
+    if "slot" in cols and "UNIQUE(user_id, day)" not in table["sql"]:
+        return
+
+    con.execute("ALTER TABLE daily_link_rewards RENAME TO daily_link_rewards_old")
+    con.execute("""
+        CREATE TABLE daily_link_rewards (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            day TEXT NOT NULL,
+            slot INTEGER NOT NULL DEFAULT 1,
+            token TEXT NOT NULL UNIQUE,
+            short_url TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL,
+            completed_at TEXT,
+            UNIQUE(user_id, day, slot)
+        )
+    """)
+    con.execute("""
+        INSERT OR IGNORE INTO daily_link_rewards(
+            id, user_id, day, slot, token, short_url, status, created_at, completed_at
+        )
+        SELECT id, user_id, day, 1, token, short_url, status, created_at, completed_at
+        FROM daily_link_rewards_old
+    """)
+    con.execute("DROP TABLE daily_link_rewards_old")
+
+
 def init_db():
     with connect_db() as con:
         con.execute("""
@@ -98,17 +119,7 @@ def init_db():
                 user_id INTEGER PRIMARY KEY,
                 username TEXT,
                 first_name TEXT,
-                points INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
-            )
-        """)
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS referrals (
-                invitee_id INTEGER PRIMARY KEY,
-                referrer_id INTEGER NOT NULL,
-                state TEXT NOT NULL DEFAULT 'pending',
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
             )
         """)
         con.execute("""
@@ -129,31 +140,27 @@ def init_db():
             )
         """)
         con.execute("""
-            CREATE TABLE IF NOT EXISTS redeem_locks (
-                user_id INTEGER PRIMARY KEY,
-                started_at TEXT NOT NULL
-            )
-        """)
-        con.execute("""
             CREATE TABLE IF NOT EXISTS daily_link_rewards (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
                 day TEXT NOT NULL,
+                slot INTEGER NOT NULL DEFAULT 1,
                 token TEXT NOT NULL UNIQUE,
                 short_url TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'pending',
                 created_at TEXT NOT NULL,
                 completed_at TEXT,
-                UNIQUE(user_id, day)
+                UNIQUE(user_id, day, slot)
             )
         """)
+        _migrate_daily_link_rewards(con)
 
 
 def upsert_user(user):
     with connect_db() as con:
         con.execute("""
-            INSERT INTO users(user_id, username, first_name, points, created_at)
-            VALUES (?, ?, ?, 0, ?)
+            INSERT INTO users(user_id, username, first_name, created_at)
+            VALUES (?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 username=excluded.username,
                 first_name=excluded.first_name
@@ -165,56 +172,12 @@ def upsert_user(user):
         ))
 
 
-def get_user(user_id):
-    with connect_db() as con:
-        return con.execute(
-            "SELECT * FROM users WHERE user_id=?", (user_id,)
-        ).fetchone()
-
-
-def get_points(user_id):
-    row = get_user(user_id)
-    return int(row["points"]) if row else 0
-
-
 def audit(event, user_id=None, detail=""):
-    # Never write a complete generated KEY to the web audit log.
     with connect_db() as con:
         con.execute(
             "INSERT INTO bot_logs(event, user_id, detail, created_at) VALUES (?, ?, ?, ?)",
             (event, user_id, str(detail)[:500], now_text()),
         )
-
-
-def set_referral(invitee_id, referrer_id):
-    if invitee_id == referrer_id:
-        return False
-
-    with connect_db() as con:
-        # A Telegram account can only be attributed once.
-        existing = con.execute(
-            "SELECT invitee_id FROM referrals WHERE invitee_id=?",
-            (invitee_id,),
-        ).fetchone()
-        if existing:
-            return False
-
-        referrer = con.execute(
-            "SELECT user_id FROM users WHERE user_id=?", (referrer_id,)
-        ).fetchone()
-        if not referrer:
-            return False
-
-        con.execute("""
-            INSERT INTO referrals(
-                invitee_id, referrer_id, state, created_at, updated_at
-            ) VALUES (?, ?, 'pending', ?, ?)
-        """, (invitee_id, referrer_id, now_text(), now_text()))
-        con.execute(
-            "INSERT INTO bot_logs(event, user_id, detail, created_at) VALUES (?, ?, ?, ?)",
-            ("REFERRAL_REGISTERED", referrer_id, f"invitee_id={invitee_id}", now_text()),
-        )
-        return True
 
 
 async def is_member(context, user_id, chat_id):
@@ -237,45 +200,6 @@ async def joined_both(context, user_id):
     return channel_ok and group_ok
 
 
-def apply_referral_membership(invitee_id, active):
-    """
-    Award +1 once when the referred user is in both chats.
-    If they leave either required chat, subtract 1.
-    Rejoining both restores the point (state transition only).
-    """
-    with connect_db() as con:
-        row = con.execute(
-            "SELECT referrer_id, state FROM referrals WHERE invitee_id=?",
-            (invitee_id,),
-        ).fetchone()
-        if not row:
-            return None
-
-        old_state = row["state"]
-        new_state = "active" if active else "inactive"
-
-        if old_state == new_state:
-            return None
-
-        # Pending -> inactive never subtracts a point that was not awarded.
-        delta = 0 if old_state == "pending" and not active else (1 if active else -1)
-        if delta:
-            con.execute(
-                "UPDATE users SET points=MAX(0, points + ?) WHERE user_id=?",
-                (delta, row["referrer_id"]),
-            )
-        con.execute(
-            "UPDATE referrals SET state=?, updated_at=? WHERE invitee_id=?",
-            (new_state, now_text(), invitee_id),
-        )
-        event = "REFERRAL_JOINED" if delta > 0 else "REFERRAL_LEFT" if delta < 0 else "REFERRAL_PENDING_INACTIVE"
-        con.execute(
-            "INSERT INTO bot_logs(event, user_id, detail, created_at) VALUES (?, ?, ?, ?)",
-            (event, row["referrer_id"], f"invitee_id={invitee_id}; delta={delta}", now_text()),
-        )
-        return row["referrer_id"], delta
-
-
 def make_join_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📢 Tham gia kênh", url="https://t.me/QanhModChannel")],
@@ -284,12 +208,14 @@ def make_join_keyboard():
     ])
 
 
-def main_keyboard():
+def main_keyboard(remaining=None):
+    label = (
+        f"🔑 Vượt link nhận KEY (còn {remaining}/{DAILY_LINK_LIMIT} lượt)"
+        if remaining is not None
+        else "🔑 Vượt link nhận KEY"
+    )
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔑 Vượt link nhận 1 KEY", callback_data="daily_link")],
-        [InlineKeyboardButton("🎁 Đổi 5 điểm lấy KEY", callback_data="redeem")],
-        [InlineKeyboardButton("⭐ Điểm của tôi", callback_data="balance"),
-         InlineKeyboardButton("🔗 Link giới thiệu", callback_data="myref")],
+        [InlineKeyboardButton(label, callback_data="daily_link")],
         [InlineKeyboardButton("🔄 Kiểm tra tham gia nhóm", callback_data="verify_join")],
     ])
 
@@ -303,7 +229,7 @@ async def require_membership(update, context):
         "🔒 <b>Bạn cần tham gia đủ 2 nhóm để sử dụng bot:</b>\n\n"
         f"📢 {CHANNEL}\n"
         f"👥 {GROUP}\n\n"
-        "Sau khi tham gia, nhấn <b>✅ Tôi đã tham gia</b>."
+        "Sau khi tham gia, nhấn <b>✅ XÁC MINH NGAY</b>."
     )
     if update.callback_query:
         await update.callback_query.answer()
@@ -317,28 +243,26 @@ async def require_membership(update, context):
     return False
 
 
-async def refresh_referred_user(context, invitee_id):
-    active = await joined_both(context, invitee_id)
-    changed = apply_referral_membership(invitee_id, active)
-    if changed:
-        referrer_id, delta = changed
-        sign = "+" if delta > 0 else ""
-        try:
-            await context.bot.send_message(
-                referrer_id,
-                f"📊 Cập nhật điểm giới thiệu: {sign}{delta} điểm.\n"
-                f"Điểm hiện tại: {get_points(referrer_id)}",
-            )
-        except Exception:
-            pass
-
-
-def referral_link(bot_username, user_id):
-    return f"https://t.me/{bot_username}?start=ref_{user_id}"
-
-
 def local_day():
     return datetime.now(LOCAL_TZ).date().isoformat()
+
+
+def get_daily_usage(user_id, day=None):
+    day = day or local_day()
+    with connect_db() as con:
+        done_count = con.execute(
+            "SELECT COUNT(*) FROM daily_link_rewards WHERE user_id=? AND day=? AND status='done'",
+            (user_id, day),
+        ).fetchone()[0]
+        active_row = con.execute(
+            """
+            SELECT slot, short_url, status FROM daily_link_rewards
+            WHERE user_id=? AND day=? AND status IN ('pending', 'processing', 'creating')
+            ORDER BY slot ASC LIMIT 1
+            """,
+            (user_id, day),
+        ).fetchone()
+    return int(done_count), active_row
 
 
 def link4m_shorten(destination_url):
@@ -354,47 +278,83 @@ def link4m_shorten(destination_url):
     data = response.json()
     if data.get("status") != "success":
         raise RuntimeError(str(data.get("message") or data.get("error") or "Link4M từ chối tạo link")[:180])
-    short_url = str(data.get("shortenedUrl", "")).replace("\\/", "/").strip()
+    short_url = str(data.get("shortenedUrl") or data.get("short_url") or "").replace("\\/", "/").strip()
     parsed = urlparse(short_url)
-    if parsed.scheme != "https" or parsed.netloc.lower() not in ("link4m.com", "link4m.co"):
-        raise RuntimeError("Link4M trả về shortenedUrl không hợp lệ")
+    host = (parsed.netloc or "").lower()
+    if parsed.scheme not in ("http", "https") or not host or not (
+        host == "link4m.com"
+        or host == "link4m.co"
+        or host.endswith(".link4m.com")
+        or host.endswith(".link4m.co")
+    ):
+        raise RuntimeError(f"Link4M trả về shortenedUrl không hợp lệ: {short_url[:100]}")
     return short_url
 
 
 def get_or_create_daily_link(user_id, bot_username):
-    """Create a two-hop Link4M chain, but expose only one URL to the user."""
+    """Create a two-hop Link4M chain for the next daily slot (up to DAILY_LINK_LIMIT)."""
     day = local_day()
     with connect_db() as con:
-        row = con.execute(
-            "SELECT * FROM daily_link_rewards WHERE user_id=? AND day=?",
+        done_count = con.execute(
+            "SELECT COUNT(*) FROM daily_link_rewards WHERE user_id=? AND day=? AND status='done'",
+            (user_id, day),
+        ).fetchone()[0]
+        if int(done_count) >= DAILY_LINK_LIMIT:
+            return None, "limit_reached", 0
+
+        existing = con.execute(
+            """
+            SELECT slot, token, short_url, status FROM daily_link_rewards
+            WHERE user_id=? AND day=? AND status IN ('pending', 'processing', 'creating')
+            ORDER BY slot ASC LIMIT 1
+            """,
             (user_id, day),
         ).fetchone()
-        if row:
-            return row["short_url"], row["status"]
+        if existing and existing["status"] != "creating" and existing["short_url"]:
+            remaining = max(0, DAILY_LINK_LIMIT - int(done_count))
+            return existing["short_url"], existing["status"], remaining
+
+        used_slots = {
+            int(r["slot"])
+            for r in con.execute(
+                "SELECT slot FROM daily_link_rewards WHERE user_id=? AND day=?",
+                (user_id, day),
+            ).fetchall()
+        }
+        next_slot = next((s for s in range(1, DAILY_LINK_LIMIT + 1) if s not in used_slots), None)
+        if next_slot is None:
+            return None, "limit_reached", 0
 
         token = secrets.token_urlsafe(18)
         con.execute(
-            "INSERT INTO daily_link_rewards(user_id,day,token,status,created_at) VALUES (?,?,?,'creating',?)",
-            (user_id, day, token, now_text()),
+            """
+            INSERT INTO daily_link_rewards(user_id,day,slot,token,status,created_at)
+            VALUES (?,?,?,?,'creating',?)
+            """,
+            (user_id, day, next_slot, token, now_text()),
         )
 
-    # Telegram start payload accepts letters, digits, '_' and '-'; '=' is not valid.
     deep_link = f"https://t.me/{bot_username}?start=reddem_{token}"
-    # The first short URL redirects to the second; the second opens the bot.
     try:
         second_hop = link4m_shorten(deep_link)
         first_hop = link4m_shorten(second_hop)
         with connect_db() as con:
             con.execute(
-                "UPDATE daily_link_rewards SET short_url=?,status='pending' WHERE user_id=? AND day=? AND token=?",
+                """
+                UPDATE daily_link_rewards SET short_url=?,status='pending'
+                WHERE user_id=? AND day=? AND token=?
+                """,
                 (first_hop, user_id, day, token),
             )
-        return first_hop, "pending"
+        remaining = max(0, DAILY_LINK_LIMIT - int(done_count))
+        return first_hop, "pending", remaining
     except Exception:
-        # Allow retry if the shortener fails; never leave a broken daily token behind.
         with connect_db() as con:
             con.execute(
-                "DELETE FROM daily_link_rewards WHERE user_id=? AND day=? AND token=? AND status='creating'",
+                """
+                DELETE FROM daily_link_rewards
+                WHERE user_id=? AND day=? AND token=? AND status='creating'
+                """,
                 (user_id, day, token),
             )
         raise
@@ -410,22 +370,25 @@ async def daily_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     me = await context.bot.get_me()
     try:
-        short_url, status = await asyncio.to_thread(get_or_create_daily_link, user.id, me.username)
-        if status == "done":
+        short_url, status, remaining = await asyncio.to_thread(
+            get_or_create_daily_link, user.id, me.username
+        )
+        if status == "limit_reached":
             await update.effective_message.reply_text(
-                "✅ Hôm nay bạn đã nhận KEY từ link rồi. Mỗi ngày chỉ nhận 1 KEY.",
-                reply_markup=main_keyboard(),
+                f"✅ Hôm nay bạn đã đủ {DAILY_LINK_LIMIT}/{DAILY_LINK_LIMIT} lượt vượt link nhận KEY. Hãy quay lại vào ngày mai.",
+                reply_markup=main_keyboard(0),
             )
             return
         if not short_url:
             raise RuntimeError("Link hôm nay chưa tạo xong, hãy thử lại sau")
+        done_count = DAILY_LINK_LIMIT - remaining
         await update.effective_message.reply_text(
-            "🔑 LINK VƯỢT NHẬN 1 KEY\n\n"
+            f"🔑 LINK VƯỢT NHẬN KEY (Lượt {done_count + 1}/{DAILY_LINK_LIMIT})\n\n"
             "Mở link bên dưới và hoàn tất đủ 2 lượt vượt. Sau đó hệ thống tự quay về bot để tạo và gửi 1 KEY cho bạn.\n\n"
             f"{short_url}\n\n"
-            "⚠️ Mỗi tài khoản Telegram chỉ nhận 1 lần/ngày.",
+            f"⚠️ Mỗi tài khoản Telegram được tối đa {DAILY_LINK_LIMIT} lần/ngày.",
             disable_web_page_preview=True,
-            reply_markup=main_keyboard(),
+            reply_markup=main_keyboard(remaining),
         )
     except Exception as exc:
         log.exception("Could not create daily Link4M link")
@@ -436,7 +399,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     upsert_user(user)
 
-    # Daily reward deep-link: /start reddem_<single-use-token>.
     if context.args:
         reward_match = re.fullmatch(r"reddem_([A-Za-z0-9_-]{12,80})", context.args[0])
         if reward_match:
@@ -449,26 +411,28 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             with connect_db() as con:
                 row = con.execute(
-                    "SELECT id,user_id,day,status FROM daily_link_rewards WHERE token=?",
+                    "SELECT id,user_id,day,slot,status FROM daily_link_rewards WHERE token=?",
                     (token,),
                 ).fetchone()
                 today = local_day()
                 if not row or int(row["user_id"]) != user.id or row["day"] != today:
-                    reward_result, reward_id = "invalid", None
+                    reward_result, reward_id, slot = "invalid", None, 0
                 elif row["status"] == "done":
-                    reward_result, reward_id = "used", row["id"]
+                    reward_result, reward_id, slot = "used", row["id"], int(row["slot"])
                 elif row["status"] == "creating":
-                    reward_result, reward_id = "not_ready", row["id"]
+                    reward_result, reward_id, slot = "not_ready", row["id"], int(row["slot"])
                 elif row["status"] == "processing":
-                    reward_result, reward_id = "processing", row["id"]
+                    reward_result, reward_id, slot = "processing", row["id"], int(row["slot"])
                 else:
-                    # Claim atomically: repeated /start requests cannot mint two keys.
                     cur = con.execute(
                         "UPDATE daily_link_rewards SET status='processing' "
                         "WHERE id=? AND status='pending'", (row["id"],),
                     )
                     reward_result = "claimed" if cur.rowcount == 1 else "processing"
-                    reward_id = row["id"]
+                    reward_id, slot = row["id"], int(row["slot"])
+
+            done_now, _ = get_daily_usage(user.id, local_day())
+            remaining_after = max(0, DAILY_LINK_LIMIT - done_now)
 
             if reward_result == "claimed":
                 try:
@@ -485,12 +449,19 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         )
                         con.execute(
                             "INSERT INTO bot_logs(event,user_id,detail,created_at) VALUES (?,?,?,?)",
-                            ("DAILY_LINK_KEY", user.id, f"masked_key={key[:4]}xxxxx; day={today}", now_text()),
+                            (
+                                "DAILY_LINK_KEY",
+                                user.id,
+                                f"masked_key={key[:4]}xxxxx; day={today}; slot={slot}",
+                                now_text(),
+                            ),
                         )
+                    done_now, _ = get_daily_usage(user.id, today)
+                    remaining_after = max(0, DAILY_LINK_LIMIT - done_now)
                     await context.bot.send_message(
                         chat_id=user.id,
                         text=(
-                            "🎉 VƯỢT LINK THÀNH CÔNG — TẶNG 1 KEY!\n\n"
+                            f"🎉 VƯỢT LINK THÀNH CÔNG (Lượt {done_now}/{DAILY_LINK_LIMIT}) — TẶNG 1 KEY!\n\n"
                             f"🔑 KEY của bạn:\n<code>{key}</code>\n\n"
                             "⚠️ Không chia sẻ KEY cho người khác."
                         ),
@@ -499,14 +470,16 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     try:
                         await context.bot.send_message(
                             chat_id=CHANNEL,
-                            text=("🎉 VƯỢT LINK NHẬN KEY THÀNH CÔNG\n"
-                                  f"User: {mask_user(user)}"),
+                            text=(
+                                "🎉 VƯỢT LINK NHẬN KEY THÀNH CÔNG\n"
+                                f"User: {mask_user(user)} ({done_now}/{DAILY_LINK_LIMIT})"
+                            ),
                         )
                     except Exception as exc:
                         log.warning("Could not post daily-link key notice: %s", exc)
                     await update.effective_message.reply_text(
-                        "✅ Đã gửi KEY vào tin nhắn riêng. Mỗi ngày bạn nhận tối đa 1 KEY.",
-                        reply_markup=main_keyboard(),
+                        f"✅ Đã gửi KEY vào tin nhắn riêng. Hôm nay còn {remaining_after}/{DAILY_LINK_LIMIT} lượt.",
+                        reply_markup=main_keyboard(remaining_after),
                     )
                 except Exception as exc:
                     with connect_db() as con:
@@ -517,82 +490,48 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     log.exception("Daily-link key generation failed")
                     await update.effective_message.reply_text(
                         f"❌ Chưa tạo được KEY. Bạn có thể thử lại bằng link cũ. Lỗi: {str(exc)[:180]}",
-                        reply_markup=main_keyboard(),
+                        reply_markup=main_keyboard(remaining_after),
                     )
                 return
             if reward_result == "used":
                 await update.effective_message.reply_text(
-                    "⚠️ Hôm nay bạn đã nhận KEY rồi. Mỗi ngày chỉ nhận 1 KEY.",
-                    reply_markup=main_keyboard(),
+                    f"⚠️ Link lượt {slot} đã được nhận KEY rồi. Hôm nay còn {remaining_after}/{DAILY_LINK_LIMIT} lượt.",
+                    reply_markup=main_keyboard(remaining_after),
                 )
                 return
             if reward_result == "processing":
                 await update.effective_message.reply_text(
                     "⏳ Yêu cầu nhận KEY đang được xử lý, vui lòng đợi.",
-                    reply_markup=main_keyboard(),
+                    reply_markup=main_keyboard(remaining_after),
                 )
                 return
             if reward_result == "not_ready":
                 await update.effective_message.reply_text(
                     "⏳ Link chưa tạo xong. Hãy quay lại bot và bấm nhận link sau ít phút.",
-                    reply_markup=main_keyboard(),
+                    reply_markup=main_keyboard(remaining_after),
                 )
                 return
             await update.effective_message.reply_text(
                 "❌ Link không hợp lệ, đã hết hạn hoặc không thuộc tài khoản này.",
-                reply_markup=main_keyboard(),
+                reply_markup=main_keyboard(remaining_after),
             )
             return
 
-        match = re.fullmatch(r"ref_(\d+)", context.args[0])
-        if match:
-            referrer_id = int(match.group(1))
-            if set_referral(user.id, referrer_id):
-                audit("REFERRAL_REGISTERED", referrer_id,
-                      f"invitee_id={user.id}")
-
-    # /start luôn hiển thị bước xác minh, kể cả khi người dùng đã tham gia.
+    done_now, _ = get_daily_usage(user.id, local_day())
+    remaining = max(0, DAILY_LINK_LIMIT - done_now)
     await update.effective_message.reply_text(
         "🔐 <b>XÁC MINH THÀNH VIÊN</b>\n\n"
         "Để sử dụng bot nhận KEY, bạn cần tham gia đầy đủ hai cộng đồng bên dưới.\n\n"
         f"📢 Kênh: {CHANNEL}\n"
-        f"👥 Nhóm: {GROUP}\n\n"
+        f"👥 Nhóm: {GROUP}\n"
+        f"🔑 Hạn mức hôm nay: <b>{done_now}/{DAILY_LINK_LIMIT}</b> lượt\n\n"
         "Sau khi tham gia cả hai nơi, nhấn nút <b>✅ XÁC MINH NGAY</b>.",
         parse_mode="HTML",
         reply_markup=make_join_keyboard(),
     )
 
 
-async def balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await require_membership(update, context):
-        return
-    points = get_points(update.effective_user.id)
-    await update.effective_message.reply_text(
-        f"⭐ Điểm hiện tại: {points}\n"
-        f"🎯 Cần thêm: {max(0, REQUIRED_POINTS - points)} điểm để đổi KEY.",
-        reply_markup=main_keyboard(),
-    )
-
-
-async def myref(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await require_membership(update, context):
-        return
-    me = await context.bot.get_me()
-    link = referral_link(me.username, update.effective_user.id)
-    await update.effective_message.reply_text(
-        "🔗 <b>LINK GIỚI THIỆU CỦA BẠN</b>\n\n"
-        f"<code>{link}</code>\n\n"
-        "Mỗi người mới chỉ được tính một lần và phải tham gia đủ 2 nhóm.",
-        parse_mode="HTML",
-        reply_markup=main_keyboard(),
-    )
-
-
 def call_key_api():
-    """
-    API is expected to return the key as plain text, e.g.
-        A13Tools-D34M-3h
-    """
     if not KEY_API_PASSWORD:
         raise RuntimeError("Thiếu KEY_API_PASSWORD trong biến môi trường")
 
@@ -613,8 +552,6 @@ def call_key_api():
     response.raise_for_status()
     body = response.text.strip()
 
-    # Accept plain key text, including a single-line response.
-    # Do not accidentally treat HTML error pages or JSON error messages as keys.
     if len(body) > 500 or "<html" in body.lower() or "<!doctype" in body.lower():
         raise RuntimeError("API trả về nội dung không hợp lệ")
 
@@ -631,124 +568,26 @@ def call_key_api():
 def mask_user(user):
     raw = user.username or user.first_name or str(user.id)
     raw = re.sub(r"\s+", "", raw)
-    # Reveal only the first four characters; never publish the full username.
     return (raw[:4] if len(raw) > 4 else raw) + "xxxxx"
-
-
-async def redeem_for_user(user, context, reply_target):
-    user_id = user.id
-    if not await joined_both(context, user_id):
-        await reply_target.reply_text(
-            "Bạn phải tham gia đủ 2 nhóm trước khi đổi KEY.",
-            reply_markup=make_join_keyboard(),
-        )
-        return
-
-    with connect_db() as con:
-        row = con.execute(
-            "SELECT points FROM users WHERE user_id=?", (user_id,)
-        ).fetchone()
-        points = int(row["points"]) if row else 0
-        if points < REQUIRED_POINTS:
-            await reply_target.reply_text(
-                f"❌ Bạn có {points}/5 điểm. Chưa đủ điểm để đổi KEY."
-            )
-            return
-        locked = con.execute(
-            "SELECT user_id FROM redeem_locks WHERE user_id=?", (user_id,)
-        ).fetchone()
-        if locked:
-            await reply_target.reply_text("⏳ Yêu cầu đổi KEY đang được xử lý.")
-            return
-        con.execute(
-            "INSERT INTO redeem_locks(user_id, started_at) VALUES (?, ?)",
-            (user_id, now_text()),
-        )
-
-    try:
-        # Generate first; deduct points only after the API returns a valid key.
-        key = await asyncio.to_thread(call_key_api)
-
-        with connect_db() as con:
-            row = con.execute(
-                "SELECT points FROM users WHERE user_id=?", (user_id,)
-            ).fetchone()
-            if not row or int(row["points"]) < REQUIRED_POINTS:
-                raise RuntimeError("Điểm đã thay đổi trong lúc tạo KEY")
-            con.execute(
-                "UPDATE users SET points=points-? WHERE user_id=?",
-                (REQUIRED_POINTS, user_id),
-            )
-            con.execute(
-                "INSERT INTO key_logs(user_id, masked_key, created_at) VALUES (?, ?, ?)",
-                (user_id, key[:4] + "xxxxx", now_text()),
-            )
-            con.execute(
-                "INSERT INTO bot_logs(event, user_id, detail, created_at) VALUES (?, ?, ?, ?)",
-                ("KEY_REDEEMED", user_id, f"masked_key={key[:4]}xxxxx; points_spent=5", now_text()),
-            )
-            con.execute("DELETE FROM redeem_locks WHERE user_id=?", (user_id,))
-
-        await context.bot.send_message(
-            chat_id=user_id,
-            text=(
-                "🎉 ĐỔI KEY THÀNH CÔNG!\n\n"
-                f"🔑 KEY của bạn:\n<code>{key}</code>\n\n"
-                "⚠️ Không chia sẻ KEY cho người khác."
-            ),
-            parse_mode="HTML",
-        )
-
-        # Publish only a masked username; never publish the actual key.
-        try:
-            await context.bot.send_message(
-                chat_id=CHANNEL,
-                text=(
-                    "🎉 ĐỔI KEY THÀNH CÔNG\n"
-                    f"User: {mask_user(user)}"
-                ),
-            )
-        except Exception as exc:
-            log.warning("Could not post success notice to channel: %s", exc)
-
-        await reply_target.reply_text(
-            f"✅ Đã tạo KEY và gửi vào tin nhắn riêng.\n"
-            f"⭐ Điểm còn lại: {get_points(user_id)}"
-        )
-
-    except Exception as exc:
-        with connect_db() as con:
-            con.execute("DELETE FROM redeem_locks WHERE user_id=?", (user_id,))
-        log.exception("Redeem failed")
-        await reply_target.reply_text(
-            "❌ Không đổi được KEY. Điểm của bạn chưa bị trừ.\n"
-            f"Lỗi: {str(exc)[:250]}"
-        )
-
-
-async def redeem(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await require_membership(update, context):
-        return
-    await redeem_for_user(
-        update.effective_user, context, update.effective_message
-    )
 
 
 async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         await update.effective_message.reply_text("⛔ Bạn không có quyền sử dụng lệnh này.")
         return
+    today = local_day()
     with connect_db() as con:
         user_count = con.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-        referral_count = con.execute("SELECT COUNT(*) FROM referrals").fetchone()[0]
-        active_count = con.execute("SELECT COUNT(*) FROM referrals WHERE state='active'").fetchone()[0]
-        redeemed_count = con.execute("SELECT COUNT(*) FROM key_logs").fetchone()[0]
+        today_done = con.execute(
+            "SELECT COUNT(*) FROM daily_link_rewards WHERE day=? AND status='done'",
+            (today,),
+        ).fetchone()[0]
+        issued_count = con.execute("SELECT COUNT(*) FROM key_logs").fetchone()[0]
     await update.effective_message.reply_text(
         "🛠 ADMIN BOT\n\n"
         f"👤 Người dùng: {user_count}\n"
-        f"🔗 Lượt giới thiệu: {referral_count}\n"
-        f"✅ Giới thiệu hợp lệ: {active_count}\n"
-        f"🎁 KEY đã đổi: {redeemed_count}\n\n"
+        f"🔑 Vượt link thành công hôm nay: {today_done}\n"
+        f"🎁 Tổng KEY đã phát: {issued_count}\n\n"
         f"🌐 Trang log: /logbotgetkey (đăng nhập web)"
     )
 
@@ -766,57 +605,30 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=make_join_keyboard(),
             )
             return
-        await refresh_referred_user(context, user.id)
+        done_now, _ = get_daily_usage(user.id, local_day())
+        remaining = max(0, DAILY_LINK_LIMIT - done_now)
         await query.message.reply_text(
-            "✅ Xác nhận bạn đã tham gia đủ 2 nhóm.",
-            reply_markup=main_keyboard(),
+            f"✅ Xác nhận bạn đã tham gia đủ 2 nhóm (còn {remaining}/{DAILY_LINK_LIMIT} lượt hôm nay).",
+            reply_markup=main_keyboard(remaining),
         )
-    elif query.data == "balance":
-        if await require_membership(update, context):
-            await query.message.reply_text(
-                f"⭐ Điểm hiện tại: {get_points(user.id)}",
-                reply_markup=main_keyboard(),
-            )
-    elif query.data == "myref":
-        if await require_membership(update, context):
-            me = await context.bot.get_me()
-            link = referral_link(me.username, user.id)
-            await query.message.reply_text(
-                f"🔗 Link giới thiệu:\n<code>{link}</code>",
-                parse_mode="HTML",
-                reply_markup=main_keyboard(),
-            )
-    elif query.data == "redeem":
-        if await require_membership(update, context):
-            await redeem_for_user(user, context, query.message)
     elif query.data == "daily_link":
         if await require_membership(update, context):
             await daily_link(update, context)
 
 
 async def chat_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """
-    Telegram sends these updates only when the bot is admin and
-    allowed to receive chat_member updates.
-    """
     cmu = update.chat_member
     if not cmu:
         return
-
     chat_username = (cmu.chat.username or "").lower()
     if chat_username not in ("qanhmodchannel", "zencheatschat"):
         return
-
-    target_id = cmu.new_chat_member.user.id
     upsert_user(cmu.new_chat_member.user)
-    # A referral's eligibility depends on membership in BOTH chats.
-    await refresh_referred_user(context, target_id)
 
 
 async def post_init(application: Application):
     me = await application.bot.get_me()
     log.info("Bot started: @%s", me.username)
-
 
 
 # ======================== FLASK WEB / LOG VIEWER ========================
@@ -837,7 +649,7 @@ LOG_HTML = """<!doctype html><html lang="vi"><head><meta charset="utf-8">
 table{width:100%;border-collapse:collapse;min-width:650px}th,td{text-align:left;padding:12px;border-bottom:1px solid #26344d;font-size:13px}
 th{color:#8fb6ff}td{color:#dce6fa}.tag{padding:5px 8px;border-radius:8px;background:#1d3555}a{color:#8fb6ff}</style></head>
 <body><main class="wrap"><h2>📋 LOG BOT NHẬN KEY</h2>
-<p>Lịch sử giới thiệu, cộng/trừ điểm và đổi KEY. KEY đầy đủ không được lưu trong log.</p>
+<p>Lịch sử vượt link và phát KEY. KEY đầy đủ không được lưu trong log.</p>
 <div class="panel"><table><thead><tr><th>Thời gian UTC</th><th>Sự kiện</th><th>User ID</th><th>Chi tiết</th></tr></thead><tbody>
 {% for r in rows %}<tr><td>{{r.created_at}}</td><td><span class="tag">{{r.event}}</span></td><td>{{r.user_id or '-'}}</td><td>{{r.detail}}</td></tr>
 {% else %}<tr><td colspan="4">Chưa có log.</td></tr>{% endfor %}</tbody></table></div>
@@ -875,7 +687,6 @@ def log_bot_get_key():
 
 
 async def telegram_worker():
-    """Run Telegram polling on its own asyncio loop/thread."""
     application = (
         Application.builder()
         .token(BOT_TOKEN)
@@ -884,9 +695,6 @@ async def telegram_worker():
     )
 
     application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("balance", balance))
-    application.add_handler(CommandHandler("myref", myref))
-    application.add_handler(CommandHandler("redeem", redeem))
     application.add_handler(CommandHandler("admin", admin_command))
     application.add_handler(CallbackQueryHandler(callbacks))
     application.add_handler(
@@ -942,8 +750,6 @@ def main():
     else:
         log.error("BOT_TOKEN is empty; web will run but Telegram bot is disabled")
 
-    # Render requires the web server to bind to 0.0.0.0 and its assigned PORT.
-    # Keep Flask in the main process so the Render proxy can reliably reach it.
     host = "0.0.0.0"
     port = int(os.environ.get("PORT", str(WEB_PORT)))
     log.info("Flask web listening on %s:%s", host, port)
