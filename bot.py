@@ -13,6 +13,7 @@ Set environment variables before running:
     KEY_DEVICE=1
     KEY_EXP=3h
     DB_PATH=referral_bot.sqlite3
+    LINK4M_API_KEY=65c47d157fbdff4d79625e57
 
 Run:
     python bot.py
@@ -68,8 +69,8 @@ CHANNEL = "@QanhModChannel"
 GROUP = "@ZencheatsChat"
 REQUIRED_POINTS = 5
 HTTP_TIMEOUT = 20
-AZLINK_API_URL = "https://azlink.io/api"
-AZLINK_API_KEY = os.getenv("AZLINK_API_KEY", "xseo_q5lzrIipiwQmEXHgaLWoMs4mYPBpgYArndtSZijht").strip()
+LINK4M_API_URL = os.getenv("LINK4M_API_URL", "https://link4m.co/api-shorten/v2").strip()
+LINK4M_API_KEY = os.getenv("LINK4M_API_KEY", "65c47d157fbdff4d79625e57").strip()
 DAILY_REWARD_POINTS = 1
 LOCAL_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
@@ -340,28 +341,28 @@ def local_day():
     return datetime.now(LOCAL_TZ).date().isoformat()
 
 
-def azlink_shorten(destination_url):
-    if not AZLINK_API_KEY:
-        raise RuntimeError("Chưa cấu hình AZLINK_API_KEY trên Render")
+def link4m_shorten(destination_url):
+    if not LINK4M_API_KEY:
+        raise RuntimeError("Chưa cấu hình LINK4M_API_KEY trên Render")
     response = requests.get(
-        AZLINK_API_URL,
-        params={"api": AZLINK_API_KEY, "url": destination_url},
+        LINK4M_API_URL,
+        params={"api": LINK4M_API_KEY, "url": destination_url},
         timeout=HTTP_TIMEOUT,
         headers={"User-Agent": "ReferralKeyBot/1.0"},
     )
     response.raise_for_status()
     data = response.json()
     if data.get("status") != "success":
-        raise RuntimeError(str(data.get("message") or data.get("error") or "AzLink từ chối tạo link")[:180])
-    short_url = data.get("shortenedUrl", "")
+        raise RuntimeError(str(data.get("message") or data.get("error") or "Link4M từ chối tạo link")[:180])
+    short_url = str(data.get("shortenedUrl", "")).replace("\\/", "/").strip()
     parsed = urlparse(short_url)
-    if parsed.scheme != "https" or parsed.netloc.lower() != "azlink.io":
-        raise RuntimeError("AzLink trả về shortenedUrl không hợp lệ")
+    if parsed.scheme != "https" or parsed.netloc.lower() not in ("link4m.com", "link4m.co"):
+        raise RuntimeError("Link4M trả về shortenedUrl không hợp lệ")
     return short_url
 
 
 def get_or_create_daily_link(user_id, bot_username):
-    """Create a two-hop AzLink chain, but expose only one URL to the user."""
+    """Create a two-hop Link4M chain, but expose only one URL to the user."""
     day = local_day()
     with connect_db() as con:
         row = con.execute(
@@ -381,8 +382,8 @@ def get_or_create_daily_link(user_id, bot_username):
     deep_link = f"https://t.me/{bot_username}?start=reddem_{token}"
     # The first short URL redirects to the second; the second opens the bot.
     try:
-        second_hop = azlink_shorten(deep_link)
-        first_hop = azlink_shorten(second_hop)
+        second_hop = link4m_shorten(deep_link)
+        first_hop = link4m_shorten(second_hop)
         with connect_db() as con:
             con.execute(
                 "UPDATE daily_link_rewards SET short_url=?,status='pending' WHERE user_id=? AND day=? AND token=?",
@@ -427,7 +428,7 @@ async def daily_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=main_keyboard(),
         )
     except Exception as exc:
-        log.exception("Could not create daily AzLink")
+        log.exception("Could not create daily Link4M link")
         await update.effective_message.reply_text(f"❌ Không tạo được link: {str(exc)[:180]}")
 
 
