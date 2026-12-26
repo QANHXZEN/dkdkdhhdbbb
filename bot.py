@@ -54,6 +54,7 @@ GROUP = "@ZencheatsChat"
 HTTP_TIMEOUT = 20
 LINK4M_API_URL = os.getenv("LINK4M_API_URL", "https://link4m.co/api-shorten/v2").strip()
 LINK4M_API_KEY = os.getenv("LINK4M_API_KEY", "65c47d157fbdff4d79625e57").strip()
+LINK4M_ALLOWED_DOMAINS = ("link4m.net", "link4m.com", "link4m.co", "link4m.org")
 DAILY_LINK_LIMIT = 3
 LOCAL_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
@@ -229,7 +230,7 @@ async def require_membership(update, context):
         "🔒 <b>Bạn cần tham gia đủ 2 nhóm để sử dụng bot:</b>\n\n"
         f"📢 {CHANNEL}\n"
         f"👥 {GROUP}\n\n"
-        "Sau khi tham gia, nhấn <b>✅ XÁC MINH NGAY</b>."
+        "Sau khi tham gia, nhấn <b>✅ Tôi đã tham gia</b>."
     )
     if update.callback_query:
         await update.callback_query.answer()
@@ -281,12 +282,9 @@ def link4m_shorten(destination_url):
     short_url = str(data.get("shortenedUrl") or data.get("short_url") or "").replace("\\/", "/").strip()
     parsed = urlparse(short_url)
     host = (parsed.netloc or "").lower()
-    if parsed.scheme not in ("http", "https") or not host or not (
-        host == "link4m.com"
-        or host == "link4m.net"
-        or host == "link4m.org"
-        or host.endswith(".link4m.com")
-        or host.endswith(".link4m.co")
+    if parsed.scheme not in ("http", "https") or not host or not any(
+        host == domain or host.endswith(f".{domain}")
+        for domain in LINK4M_ALLOWED_DOMAINS
     ):
         raise RuntimeError(f"Link4M trả về shortenedUrl không hợp lệ: {short_url[:100]}")
     return short_url
@@ -519,7 +517,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
     done_now, _ = get_daily_usage(user.id, local_day())
-    remaining = max(0, DAILY_LINK_LIMIT - done_now)
     await update.effective_message.reply_text(
         "🔐 <b>XÁC MINH THÀNH VIÊN</b>\n\n"
         "Để sử dụng bot nhận KEY, bạn cần tham gia đầy đủ hai cộng đồng bên dưới.\n\n"
