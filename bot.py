@@ -203,7 +203,6 @@ def init_db():
                 UNIQUE(round_id, user_id)
             )
         """)
-        # Dọn phiên kẹt khi khởi động lại
         con.execute(
             "UPDATE tx_rounds SET status='cancelled', settled_at=? WHERE status IN ('open', 'rolling')",
             (now_text(),),
@@ -294,7 +293,10 @@ def main_keyboard(remaining=None, user_id=None):
         [InlineKeyboardButton("💰 Số dư", callback_data="balance")],
     ]
     if user_id and is_admin(user_id):
-        rows.append([InlineKeyboardButton("🎲 Mở phiên TX", callback_data="start_tx")])
+        rows.append([
+            InlineKeyboardButton("🎲 Mở phiên TX", callback_data="start_tx"),
+            InlineKeyboardButton("➕ Cộng điểm", callback_data="admin_addpoint"),
+        ])
     return InlineKeyboardMarkup(rows)
 
 
@@ -735,6 +737,20 @@ def get_cau_history(limit: int = 12) -> str:
     return "".join(chars) if chars else "Chưa có"
 
 
+async def _roll_one_dice(bot, chat_id: str | int, idx: int) -> int:
+    for attempt in range(1, 4):
+        try:
+            msg = await bot.send_dice(chat_id=chat_id, emoji="🎲")
+            if msg and msg.dice and msg.dice.value:
+                return int(msg.dice.value)
+        except Exception as exc:
+            log.warning("Dice #%s attempt %s failed on %s: %s", idx, attempt, chat_id, exc)
+            await asyncio.sleep(1.5)
+    val = random.randint(1, 6)
+    log.warning("Dice #%s fallback random=%s on %s", idx, val, chat_id)
+    return val
+
+
 async def start_tx_round(bot, chat_id: str | int):
     global ACTIVE_TX_ROUND
     if not TX_ENABLED:
@@ -778,31 +794,32 @@ async def start_tx_round(bot, chat_id: str | int):
     with connect_db() as con:
         con.execute("UPDATE tx_rounds SET channel_msg_id=? WHERE round_id=?", (msg.message_id, round_id))
 
-    asyncio.create_task(settle_tx_round_after_delay(bot, round_id, chat_id))
+    asyncio.create_task(settle_tx_round_after_delay(bot, round_id, chat_id, delay=TX_DURATION_SECONDS))
     return round_id, "ok"
 
 
-async def settle_tx_round_after_delay(bot, round_id: int, chat_id: str | int):
-    await asyncio.sleep(TX_DURATION_SECONDS)
-    with ACTIVE_TX_LOCK:
-        if not ACTIVE_TX_ROUND or ACTIVE_TX_ROUND["round_id"] != round_id:
-            return
-        ACTIVE_TX_ROUND = None
+async def settle_tx_round_after_delay(bot, round_id: int, chat_id: str | int, delay: int = TX_DURATION_SECONDS):
+    global ACTIVE_TX_ROUND
+    try:
+        if delay > 0:
+            await asyncio.sleep(delay)
+    finally:
+        with ACTIVE_TX_LOCK:
+            if ACTIVE_TX_ROUND and ACTIVE_TX_ROUND.get("round_id") == round_id:
+                ACTIVE_TX_ROUND = None
 
     with connect_db() as con:
+        row = con.execute("SELECT status FROM tx_rounds WHERE round_id=?", (round_id,)).fetchone()
+        if not row or row["status"] == "cancelled":
+            return
         con.execute("UPDATE tx_rounds SET status='rolling' WHERE round_id=?", (round_id,))
 
-    try:
-        d1_msg = await bot.send_dice(chat_id=chat_id, emoji="🎲")
-        d2_msg = await bot.send_dice(chat_id=chat_id, emoji="🎲")
-        d3_msg = await bot.send_dice(chat_id=chat_id, emoji="🎲")
-        await asyncio.sleep(4)
-        d1 = d1_msg.dice.value if d1_msg.dice else random.randint(1, 6)
-        d2 = d2_msg.dice.value if d2_msg.dice else random.randint(1, 6)
-        d3 = d3_msg.dice.value if d3_msg.dice else random.randint(1, 6)
-    except Exception:
-        log.exception("Dice roll failed for round %s", round_id)
-        d1, d2, d3 = random.randint(1, 6), random.randint(1, 6), random.randint(1, 6)
+    d1 = await _roll_one_dice(bot, chat_id, 1)
+    await asyncio.sleep(3.2)
+    d2 = await _roll_one_dice(bot, chat_id, 2)
+    await asyncio.sleep(3.2)
+    d3 = await _roll_one_dice(bot, chat_id, 3)
+    await asyncio.sleep(2.0)
 
     total = d1 + d2 + d3
     result = "TAI" if total >= 11 else "XIU"
@@ -837,16 +854,35 @@ async def settle_tx_round_after_delay(bot, round_id: int, chat_id: str | int):
         if winners
         else "😢 Không có người thắng phiên này."
     )
-    await bot.send_message(
-        chat_id=chat_id,
-        text=(
-            f"🎲 <b>KẾT QUẢ PHIÊN {round_id:04d}</b>\n"
-            f"{faces} = <b>{total}</b> → <b>{result_vi}</b>\n"
-            f"Cầu: {get_cau_history(12)}\n"
-            f"{win_text}"
-        ),
-        parse_mode="HTML",
+    text = (
+        f"🎲 <b>KẾT QUẢ PHIÊN {round_id:04d}</b>\n"
+        f"{faces} = <b>{total}</b> → <b>{result_vi}</b>\n"
+        f"Cầu: {get_cau_history(12)}\n"
+        f"{win_text}"
     )
+    try:
+        await bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML")
+    except Exception as exc:
+        log.exception("Failed to send TX result for round %s: %s", round_id, exc)
+        try:
+            await bot.send_message(chat_id=ADMIN_ID, text=f"⚠️ Lỗi gửi kết quả phiên {round_id:04d}: {exc}")
+        except Exception:
+            pass
+
+
+async def roll_now_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global ACTIVE_TX_ROUND
+    if not is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("⛔ Chỉ admin mới được tung ngay.")
+        return
+    with ACTIVE_TX_LOCK:
+        active = dict(ACTIVE_TX_ROUND) if ACTIVE_TX_ROUND else None
+        ACTIVE_TX_ROUND = None
+    if not active:
+        await update.effective_message.reply_text("⚠️ Không có phiên nào đang mở.")
+        return
+    asyncio.create_task(settle_tx_round_after_delay(context.bot, active["round_id"], active["chat_id"], delay=0))
+    await update.effective_message.reply_text(f"🎲 Đang tung 3 xúc xắc phiên {active['round_id']:04d}...")
 
 
 async def handle_tx_comment(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -940,6 +976,16 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif query.data == "balance":
         pts = get_points(user.id)
         await query.message.reply_text(f"💰 Số dư của bạn: <b>{fmt_pts(pts)} điểm</b>.", parse_mode="HTML")
+    elif query.data == "admin_addpoint":
+        if not is_admin(user.id):
+            await query.message.reply_text("⛔ Chỉ admin mới được cộng điểm.")
+            return
+        await query.message.reply_text(
+            "➕ <b>CỘNG / TRỪ ĐIỂM (ADMIN)</b>\n\n"
+            "• Theo ID: <code>/addpoint &lt;user_id&gt; &lt;số điểm&gt;</code>\n"
+            "• Reply tin nhắn: <code>/addpoint &lt;số điểm&gt;</code>",
+            parse_mode="HTML",
+        )
     elif query.data == "start_tx":
         if not is_admin(user.id):
             await query.message.reply_text("⛔ Chỉ admin mới được mở phiên Tài Xỉu.")
@@ -1009,6 +1055,7 @@ async def telegram_worker():
     application.add_handler(CommandHandler("txon", tx_on_command))
     application.add_handler(CommandHandler("txoff", tx_off_command))
     application.add_handler(CommandHandler("resettx", reset_tx_command))
+    application.add_handler(CommandHandler("rollnow", roll_now_command))
     application.add_handler(CommandHandler("addpoint", add_point_command))
     application.add_handler(CallbackQueryHandler(callbacks))
     application.add_handler(ChatMemberHandler(chat_member_update, ChatMemberHandler.CHAT_MEMBER))
