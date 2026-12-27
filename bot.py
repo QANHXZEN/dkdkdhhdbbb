@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-KEY BOT + ANTI-BYPASS + POINTS + CHECKIN + TAI XIU — Python 3.10+
+KEY BOT + ANTI-BYPASS + POINTS + CHECKIN + TAI XIU (ADMIN CONTROLLED) — Python 3.10+
 Install:
     pip install "python-telegram-bot[job-queue]==21.10" requests flask
 """
@@ -10,7 +10,6 @@ import os
 import asyncio
 import hashlib
 import hmac
-import json
 import logging
 import random
 import re
@@ -36,6 +35,7 @@ from telegram.ext import (
     filters,
 )
 
+# ======================== CẤU HÌNH ========================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "8619108310:AAFGiq48HDjmRCq_V6lDa2yQD14gCXgmJFg").strip()
 KEY_API_BASE = os.getenv("KEY_API_BASE", "https://ptavqamod.x10.mx/admin.php").strip()
 KEY_API_USER = os.getenv("KEY_API_USER", "Qanhno1DzTools").strip()
@@ -53,7 +53,7 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "8588555065"))
 CHANNEL = os.getenv("CHANNEL", "@QanhModChannel").strip()
 GROUP = os.getenv("GROUP", "@ZencheatsChat").strip()
 TX_CHANNEL = os.getenv("TX_CHANNEL", CHANNEL).strip()
-TX_DISCUSSION_CHAT_ID = int(os.getenv("TX_DISCUSSION_CHAT_ID", "0"))  # ID nhóm thảo luận gắn với kênh
+TX_DISCUSSION_CHAT_ID = int(os.getenv("TX_DISCUSSION_CHAT_ID", "0"))
 
 HTTP_TIMEOUT = 20
 LINK4M_API_URL = os.getenv("LINK4M_API_URL", "https://link4m.co/api-shorten/v2").strip()
@@ -61,8 +61,8 @@ LINK4M_API_KEY = os.getenv("LINK4M_API_KEY", "65c47d157fbdff4d79625e57").strip()
 LINK4M_ALLOWED_DOMAINS = ("link4m.net", "link4m.com", "link4m.co", "link4m.org")
 LINK4M_HOPS = max(1, min(2, int(os.getenv("LINK4M_HOPS", "1"))))
 
-# Cấu hình điểm & chống bypass
-DAILY_LINK_LIMIT = 4          # 2 lần/ngày (mỗi lần 2 link hoặc 4 link/ngày) = 4 điểm
+# Điểm, chống bypass & Tài Xỉu
+DAILY_LINK_LIMIT = 4
 LINK_REWARD_POINTS = 1.0      # 4 link = 4 điểm
 KEY_COST_POINTS = 5.0         # 5 điểm = 1 key
 CHECKIN_POINTS = 0.5          # Điểm danh = 0.5 điểm/ngày
@@ -80,10 +80,13 @@ logging.basicConfig(
 )
 log = logging.getLogger("key-bot")
 
-MAIN_LOOP: asyncio.AbstractEventLoop | None = None
-MAIN_APP: Application | None = None
+TX_ENABLED = True
 ACTIVE_TX_LOCK = threading.Lock()
 ACTIVE_TX_ROUND: dict | None = None
+
+
+def is_admin(user_id: int) -> bool:
+    return int(user_id) == int(ADMIN_ID)
 
 
 def now_text() -> str:
@@ -164,14 +167,14 @@ def init_db():
             )
         """)
         link_cols = {r["name"] for r in con.execute("PRAGMA table_info(daily_link_rewards)").fetchall()}
-        for col_sql in (
+        for col_name, col_def in (
             ("sig", "TEXT NOT NULL DEFAULT ''"),
             ("created_ts", "INTEGER NOT NULL DEFAULT 0"),
             ("min_claim_ts", "INTEGER NOT NULL DEFAULT 0"),
             ("expires_ts", "INTEGER NOT NULL DEFAULT 0"),
         ):
-            if col_sql[0] not in link_cols:
-                con.execute(f"ALTER TABLE daily_link_rewards ADD COLUMN {col_sql[0]} {col_sql[1]}")
+            if col_name not in link_cols:
+                con.execute(f"ALTER TABLE daily_link_rewards ADD COLUMN {col_name} {col_def}")
 
         con.execute("""
             CREATE TABLE IF NOT EXISTS tx_rounds (
@@ -200,6 +203,11 @@ def init_db():
                 UNIQUE(round_id, user_id)
             )
         """)
+        # Dọn phiên kẹt khi khởi động lại
+        con.execute(
+            "UPDATE tx_rounds SET status='cancelled', settled_at=? WHERE status IN ('open', 'rolling')",
+            (now_text(),),
+        )
 
 
 def sign_token(user_id: int, day: str, slot: int, token: str, expires_ts: int) -> str:
@@ -208,6 +216,8 @@ def sign_token(user_id: int, day: str, slot: int, token: str, expires_ts: int) -
 
 
 def upsert_user(user):
+    if not user:
+        return
     with connect_db() as con:
         con.execute("""
             INSERT INTO users(user_id, username, first_name, points, created_at)
@@ -269,23 +279,23 @@ def make_join_keyboard():
     ])
 
 
-def main_keyboard(remaining=None):
+def main_keyboard(remaining=None, user_id=None):
     label = (
         f"🔑 Vượt link (+1đ, còn {remaining}/{DAILY_LINK_LIMIT})"
         if remaining is not None
         else "🔑 Vượt link nhận điểm"
     )
-    return InlineKeyboardMarkup([
+    rows = [
         [InlineKeyboardButton(label, callback_data="daily_link")],
         [
             InlineKeyboardButton("📅 Điểm danh (+0.5đ)", callback_data="checkin"),
             InlineKeyboardButton("🎁 Đổi KEY (5đ)", callback_data="redeem_key"),
         ],
-        [
-            InlineKeyboardButton("💰 Số dư", callback_data="balance"),
-            InlineKeyboardButton("🎲 Mở phiên TX", callback_data="start_tx"),
-        ],
-    ])
+        [InlineKeyboardButton("💰 Số dư", callback_data="balance")],
+    ]
+    if user_id and is_admin(user_id):
+        rows.append([InlineKeyboardButton("🎲 Mở phiên TX", callback_data="start_tx")])
+    return InlineKeyboardMarkup(rows)
 
 
 def get_daily_usage(user_id, day=None):
@@ -402,7 +412,6 @@ def get_or_create_daily_link(user_id: int, bot_username: str):
 
 
 def call_key_api() -> str:
-    """Gọi API tạo KEY. Nếu hết mã / API lỗi sẽ raise RuntimeError và KHÔNG phát KEY."""
     if not KEY_API_PASSWORD:
         raise RuntimeError("Thiếu KEY_API_PASSWORD")
 
@@ -452,7 +461,6 @@ async def redeem_key_for_user(update: Update, context: ContextTypes.DEFAULT_TYPE
                 parse_mode="HTML",
             )
             return
-        # Khóa tạm điểm để tránh race condition
         cur = con.execute(
             "UPDATE users SET points = ROUND(points - ?, 4) WHERE user_id=? AND points >= ?",
             (KEY_COST_POINTS, user.id, KEY_COST_POINTS),
@@ -464,7 +472,6 @@ async def redeem_key_for_user(update: Update, context: ContextTypes.DEFAULT_TYPE
     try:
         key = await asyncio.to_thread(call_key_api)
     except Exception as exc:
-        # Hoàn điểm nếu hết mã hoặc API lỗi -> tuyệt đối không phát KEY
         add_points(user.id, KEY_COST_POINTS, f"refund_no_key:{str(exc)[:80]}")
         audit("KEY_OUT_OF_STOCK", user.id, str(exc))
         await update.effective_message.reply_text(
@@ -540,17 +547,17 @@ async def daily_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if status == "limit_reached":
             await update.effective_message.reply_text(
                 f"✅ Hôm nay bạn đã đủ {DAILY_LINK_LIMIT}/{DAILY_LINK_LIMIT} lượt vượt link (4 điểm).",
-                reply_markup=main_keyboard(0),
+                reply_markup=main_keyboard(0, user.id),
             )
             return
         done_count = DAILY_LINK_LIMIT - remaining
         await update.effective_message.reply_text(
             f"🔑 <b>LINK VƯỢT NHẬN ĐIỂM</b> (Lượt {done_count + 1}/{DAILY_LINK_LIMIT} • +{fmt_pts(LINK_REWARD_POINTS)}đ)\n\n"
             f"{short_url}\n\n"
-            f"⏱️ Chống bypass: cần vượt tối thiểu {MIN_BYPASS_SECONDS}s và quay lại trước khi hết hạn.",
+            f"⏱️ Anti-bypass: cần vượt tối thiểu {MIN_BYPASS_SECONDS}s và quay lại trước khi hết hạn.",
             parse_mode="HTML",
             disable_web_page_preview=True,
-            reply_markup=main_keyboard(remaining),
+            reply_markup=main_keyboard(remaining, user.id),
         )
     except Exception as exc:
         await update.effective_message.reply_text(f"❌ Không tạo được link: {str(exc)[:180]}")
@@ -618,7 +625,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"✅ Vượt link hợp lệ! Bạn nhận <b>+{fmt_pts(LINK_REWARD_POINTS)} điểm</b> ({done_now}/{DAILY_LINK_LIMIT} hôm nay).\n"
             f"💰 Số dư: <b>{fmt_pts(pts)} điểm</b> (cần {fmt_pts(KEY_COST_POINTS)} điểm để đổi KEY).",
             parse_mode="HTML",
-            reply_markup=main_keyboard(rem),
+            reply_markup=main_keyboard(rem, user.id),
         )
         return
 
@@ -632,7 +639,88 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• Tài Xỉu: cược tối thiểu <b>2 điểm</b>, 35s/phiên\n"
         f"• Số dư của bạn: <b>{fmt_pts(pts)} điểm</b>",
         parse_mode="HTML",
-        reply_markup=main_keyboard(max(0, DAILY_LINK_LIMIT - done_now)),
+        reply_markup=main_keyboard(max(0, DAILY_LINK_LIMIT - done_now), user.id),
+    )
+
+
+# ======================== ADMIN COMMANDS ========================
+async def tx_on_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global TX_ENABLED
+    if not is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("⛔ Chỉ admin mới được bật Tài Xỉu.")
+        return
+    TX_ENABLED = True
+    await update.effective_message.reply_text("✅ Đã <b>BẬT</b> minigame Tài Xỉu.", parse_mode="HTML")
+
+
+async def tx_off_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global TX_ENABLED, ACTIVE_TX_ROUND
+    if not is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("⛔ Chỉ admin mới được tắt Tài Xỉu.")
+        return
+    TX_ENABLED = False
+    with ACTIVE_TX_LOCK:
+        ACTIVE_TX_ROUND = None
+    with connect_db() as con:
+        con.execute(
+            "UPDATE tx_rounds SET status='cancelled', settled_at=? WHERE status IN ('open', 'rolling')",
+            (now_text(),),
+        )
+    await update.effective_message.reply_text("🛑 Đã <b>TẮT</b> minigame Tài Xỉu.", parse_mode="HTML")
+
+
+async def reset_tx_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global ACTIVE_TX_ROUND
+    if not is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("⛔ Chỉ admin mới được reset phiên.")
+        return
+    with ACTIVE_TX_LOCK:
+        ACTIVE_TX_ROUND = None
+    with connect_db() as con:
+        con.execute(
+            "UPDATE tx_rounds SET status='cancelled', settled_at=? WHERE status IN ('open', 'rolling')",
+            (now_text(),),
+        )
+    await update.effective_message.reply_text("♻️ Đã reset trạng thái phiên Tài Xỉu.")
+
+
+async def add_point_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("⛔ Chỉ admin mới được cộng điểm.")
+        return
+
+    msg = update.effective_message
+    try:
+        if msg.reply_to_message and len(context.args) == 1:
+            target_user = msg.reply_to_message.from_user
+            upsert_user(target_user)
+            target_id = target_user.id
+            amount = float(context.args[0])
+        elif len(context.args) == 2:
+            target_id = int(context.args[0])
+            amount = float(context.args[1])
+        else:
+            await msg.reply_text(
+                "Cú pháp:\n• <code>/addpoint &lt;user_id&gt; &lt;số điểm&gt;</code>\n• Reply tin nhắn: <code>/addpoint &lt;số điểm&gt;</code>",
+                parse_mode="HTML",
+            )
+            return
+    except ValueError:
+        await msg.reply_text("❌ User ID hoặc số điểm không hợp lệ.")
+        return
+
+    with connect_db() as con:
+        if not con.execute("SELECT 1 FROM users WHERE user_id=?", (target_id,)).fetchone():
+            con.execute(
+                "INSERT INTO users(user_id, username, first_name, points, created_at) VALUES (?, '', '', 0, ?)",
+                (target_id, now_text()),
+            )
+    add_points(target_id, amount, f"admin_by_{update.effective_user.id}")
+    new_pts = get_points(target_id)
+    await msg.reply_text(
+        f"✅ Đã cập nhật <b>{amount:+.2f} điểm</b> cho <code>{target_id}</code>.\n"
+        f"💰 Số dư mới: <b>{fmt_pts(new_pts)} điểm</b>.",
+        parse_mode="HTML",
     )
 
 
@@ -649,9 +737,12 @@ def get_cau_history(limit: int = 12) -> str:
 
 async def start_tx_round(bot, chat_id: str | int):
     global ACTIVE_TX_ROUND
+    if not TX_ENABLED:
+        return None, "disabled"
+
     with ACTIVE_TX_LOCK:
         if ACTIVE_TX_ROUND is not None:
-            return None
+            return None, "active"
         with connect_db() as con:
             cur = con.execute(
                 "INSERT INTO tx_rounds(status, created_at) VALUES ('open', ?)",
@@ -661,27 +752,34 @@ async def start_tx_round(bot, chat_id: str | int):
         ACTIVE_TX_ROUND = {"round_id": round_id, "chat_id": chat_id}
 
     cau = get_cau_history(12)
-    msg = await bot.send_message(
-        chat_id=chat_id,
-        text=(
-            f"Phiên {round_id:04d}\n"
-            f"Cầu: {cau}\n"
-            f"⏱️ Thời gian cược: {TX_DURATION_SECONDS}s (Tối thiểu {fmt_pts(MIN_BET_POINTS)} điểm)\n"
-            f"Gõ dưới bình luận: <code>Tai &lt;số điểm&gt;</code> hoặc <code>Xiu &lt;số điểm&gt;</code>"
-        ),
-        parse_mode="HTML",
-    )
-    with ACTIVE_TX_LOCK:
-        if ACTIVE_TX_ROUND and ACTIVE_TX_ROUND["round_id"] == round_id:
-            ACTIVE_TX_ROUND["channel_msg_id"] = msg.message_id
-            con_msg_id = msg.message_id
-        else:
-            con_msg_id = msg.message_id
+    try:
+        msg = await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"Phiên {round_id:04d}\n"
+                f"Cầu: {cau}\n"
+                f"⏱️ Thời gian cược: {TX_DURATION_SECONDS}s (Tối thiểu {fmt_pts(MIN_BET_POINTS)} điểm)\n"
+                f"Gõ dưới bình luận: <code>Tai &lt;số điểm&gt;</code> hoặc <code>Xiu &lt;số điểm&gt;</code>"
+            ),
+            parse_mode="HTML",
+        )
+    except Exception as exc:
+        with ACTIVE_TX_LOCK:
+            if ACTIVE_TX_ROUND and ACTIVE_TX_ROUND["round_id"] == round_id:
+                ACTIVE_TX_ROUND = None
+        with connect_db() as con:
+            con.execute(
+                "UPDATE tx_rounds SET status='failed', settled_at=? WHERE round_id=?",
+                (now_text(), round_id),
+            )
+        log.exception("Failed to post TX round %s to %s", round_id, chat_id)
+        raise RuntimeError(f"Gửi tin lên kênh {chat_id} lỗi: {exc}") from exc
+
     with connect_db() as con:
-        con.execute("UPDATE tx_rounds SET channel_msg_id=? WHERE round_id=?", (con_msg_id, round_id))
+        con.execute("UPDATE tx_rounds SET channel_msg_id=? WHERE round_id=?", (msg.message_id, round_id))
 
     asyncio.create_task(settle_tx_round_after_delay(bot, round_id, chat_id))
-    return round_id
+    return round_id, "ok"
 
 
 async def settle_tx_round_after_delay(bot, round_id: int, chat_id: str | int):
@@ -694,15 +792,18 @@ async def settle_tx_round_after_delay(bot, round_id: int, chat_id: str | int):
     with connect_db() as con:
         con.execute("UPDATE tx_rounds SET status='rolling' WHERE round_id=?", (round_id,))
 
-    # Tung 3 xúc xắc thật của Telegram
-    d1_msg = await bot.send_dice(chat_id=chat_id, emoji="🎲")
-    d2_msg = await bot.send_dice(chat_id=chat_id, emoji="🎲")
-    d3_msg = await bot.send_dice(chat_id=chat_id, emoji="🎲")
-    await asyncio.sleep(4)
+    try:
+        d1_msg = await bot.send_dice(chat_id=chat_id, emoji="🎲")
+        d2_msg = await bot.send_dice(chat_id=chat_id, emoji="🎲")
+        d3_msg = await bot.send_dice(chat_id=chat_id, emoji="🎲")
+        await asyncio.sleep(4)
+        d1 = d1_msg.dice.value if d1_msg.dice else random.randint(1, 6)
+        d2 = d2_msg.dice.value if d2_msg.dice else random.randint(1, 6)
+        d3 = d3_msg.dice.value if d3_msg.dice else random.randint(1, 6)
+    except Exception:
+        log.exception("Dice roll failed for round %s", round_id)
+        d1, d2, d3 = random.randint(1, 6), random.randint(1, 6), random.randint(1, 6)
 
-    d1 = d1_msg.dice.value if d1_msg.dice else random.randint(1, 6)
-    d2 = d2_msg.dice.value if d2_msg.dice else random.randint(1, 6)
-    d3 = d3_msg.dice.value if d3_msg.dice else random.randint(1, 6)
     total = d1 + d2 + d3
     result = "TAI" if total >= 11 else "XIU"
     result_vi = "TÀI" if result == "TAI" else "XỈU"
@@ -724,14 +825,8 @@ async def settle_tx_round_after_delay(bot, round_id: int, chat_id: str | int):
         for b in bets:
             if b["choice"] == result:
                 payout = round(float(b["amount"]) * 1.95, 2)
-                con.execute(
-                    "UPDATE tx_bets SET status='won', payout=? WHERE id=?",
-                    (payout, b["id"]),
-                )
-                con.execute(
-                    "UPDATE users SET points = ROUND(points + ?, 4) WHERE user_id=?",
-                    (payout, b["user_id"]),
-                )
+                con.execute("UPDATE tx_bets SET status='won', payout=? WHERE id=?", (payout, b["id"]))
+                con.execute("UPDATE users SET points = ROUND(points + ?, 4) WHERE user_id=?", (payout, b["user_id"]))
                 winners.append((b["user_id"], payout))
             else:
                 con.execute("UPDATE tx_bets SET status='lost' WHERE id=?", (b["id"],))
@@ -755,6 +850,8 @@ async def settle_tx_round_after_delay(bot, round_id: int, chat_id: str | int):
 
 
 async def handle_tx_comment(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not TX_ENABLED:
+        return
     msg = update.effective_message
     user = update.effective_user
     if not msg or not msg.text or not user or user.is_bot:
@@ -782,10 +879,7 @@ async def handle_tx_comment(update: Update, context: ContextTypes.DEFAULT_TYPE):
     upsert_user(user)
 
     with connect_db() as con:
-        already = con.execute(
-            "SELECT 1 FROM tx_bets WHERE round_id=? AND user_id=?", (round_id, user.id)
-        ).fetchone()
-        if already:
+        if con.execute("SELECT 1 FROM tx_bets WHERE round_id=? AND user_id=?", (round_id, user.id)).fetchone():
             await msg.reply_text("⚠️ Bạn đã cược phiên này rồi.")
             return
         cur = con.execute(
@@ -807,14 +901,19 @@ async def handle_tx_comment(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def tx_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
-        await update.effective_message.reply_text("⛔ Chỉ admin mới mở phiên thủ công.")
+    if not is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("⛔ Chỉ admin mới được mở phiên Tài Xỉu.")
         return
-    rid = await start_tx_round(context.bot, TX_CHANNEL)
-    if rid:
-        await update.effective_message.reply_text(f"✅ Đã mở phiên Tài Xỉu {rid:04d} trên {TX_CHANNEL}.")
-    else:
-        await update.effective_message.reply_text("⚠️ Đang có phiên Tài Xỉu chạy.")
+    try:
+        rid, state = await start_tx_round(context.bot, TX_CHANNEL)
+        if state == "disabled":
+            await update.effective_message.reply_text("🛑 Tài Xỉu đang tắt. Dùng /txon để bật.")
+        elif state == "active":
+            await update.effective_message.reply_text("⚠️ Đang có phiên chạy.")
+        else:
+            await update.effective_message.reply_text(f"✅ Đã mở phiên {rid:04d} trên {TX_CHANNEL}.")
+    except Exception as exc:
+        await update.effective_message.reply_text(f"❌ Lỗi đăng kênh {TX_CHANNEL}: {exc}")
 
 
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -830,7 +929,7 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         done_now, _ = get_daily_usage(user.id, local_day())
         await query.message.reply_text(
             "✅ Đã xác minh tham gia đủ 2 nhóm.",
-            reply_markup=main_keyboard(max(0, DAILY_LINK_LIMIT - done_now)),
+            reply_markup=main_keyboard(max(0, DAILY_LINK_LIMIT - done_now), user.id),
         )
     elif query.data == "daily_link":
         await daily_link(update, context)
@@ -842,13 +941,19 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pts = get_points(user.id)
         await query.message.reply_text(f"💰 Số dư của bạn: <b>{fmt_pts(pts)} điểm</b>.", parse_mode="HTML")
     elif query.data == "start_tx":
-        if user.id != ADMIN_ID:
+        if not is_admin(user.id):
             await query.message.reply_text("⛔ Chỉ admin mới được mở phiên Tài Xỉu.")
             return
-        rid = await start_tx_round(context.bot, TX_CHANNEL)
-        await query.message.reply_text(
-            f"✅ Đã mở phiên {rid:04d}." if rid else "⚠️ Đang có phiên chạy."
-        )
+        try:
+            rid, state = await start_tx_round(context.bot, TX_CHANNEL)
+            if state == "disabled":
+                await query.message.reply_text("🛑 Tài Xỉu đang tắt. Dùng /txon để bật.")
+            elif state == "active":
+                await query.message.reply_text("⚠️ Đang có phiên chạy.")
+            else:
+                await query.message.reply_text(f"✅ Đã mở phiên {rid:04d}.")
+        except Exception as exc:
+            await query.message.reply_text(f"❌ Lỗi đăng kênh {TX_CHANNEL}: {exc}")
 
 
 async def chat_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -878,6 +983,11 @@ def index():
     return Response("OK", status=200)
 
 
+@web_app.get("/healthz")
+def healthz():
+    return Response("ok", status=200)
+
+
 @web_app.get("/logbotgetkey")
 def log_bot_get_key():
     if not LOG_WEB_PASSWORD:
@@ -890,16 +1000,16 @@ def log_bot_get_key():
 
 
 async def telegram_worker():
-    global MAIN_LOOP, MAIN_APP
-    MAIN_LOOP = asyncio.get_running_loop()
-
     application = Application.builder().token(BOT_TOKEN).build()
-    MAIN_APP = application
 
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("checkin", checkin_cmd))
     application.add_handler(CommandHandler("key", redeem_key_for_user))
     application.add_handler(CommandHandler("tx", tx_command))
+    application.add_handler(CommandHandler("txon", tx_on_command))
+    application.add_handler(CommandHandler("txoff", tx_off_command))
+    application.add_handler(CommandHandler("resettx", reset_tx_command))
+    application.add_handler(CommandHandler("addpoint", add_point_command))
     application.add_handler(CallbackQueryHandler(callbacks))
     application.add_handler(ChatMemberHandler(chat_member_update, ChatMemberHandler.CHAT_MEMBER))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_tx_comment))
